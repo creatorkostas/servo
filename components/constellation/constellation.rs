@@ -5905,7 +5905,16 @@ where
                 .skip(history_length)
                 .flatten();
 
-            past_trim.chain(future_trim).collect::<Vec<_>>()
+            // Going back to a discarded page repeats its request, which must not send a form again.
+            let pipelines = &self.pipelines;
+            past_trim
+                .chain(future_trim)
+                .filter(|id| {
+                    pipelines
+                        .get(id)
+                        .is_none_or(|pipeline| pipeline.load_data.method.as_str() == "GET")
+                })
+                .collect::<Vec<_>>()
         };
 
         let mut dead_pipelines = vec![];
