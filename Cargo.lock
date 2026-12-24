@@ -9346,6 +9346,7 @@ dependencies = [
  "gleam",
  "image",
  "log",
+ "postcard",
  "rayon",
  "rustc-hash 2.1.3",
  "servo-allocator",
