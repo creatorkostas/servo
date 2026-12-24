@@ -177,6 +177,7 @@ pub struct SVGElementData<'dom> {
     /// The SVG's XML source represented as a base64 encoded `data:` url.
     pub source: Option<Result<ServoUrl, ()>>,
     pub view_box_ratio: Option<f32>,
+    pub preserve_aspect_ratio: Option<&'dom AttrValue>,
     pub width: Option<&'dom AttrValue>,
     pub height: Option<&'dom AttrValue>,
     pub svg_id: Uuid,
