@@ -16,10 +16,14 @@ use layout_api::SVGElementData;
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, parse_double};
 use style::parser::ParserContext;
+use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 use style::str::char_is_whitespace;
 use style::stylesheets::Origin;
+use style::values::computed::Color;
+use style::values::computed::svg::{SVGPaint, SVGPaintKind};
+use style::values::generics::svg::SVGPaintFallback;
 use style::values::specified::LengthPercentage;
-use style_traits::ParsingMode;
+use style_traits::{ParsingMode, ToCss};
 use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
@@ -39,6 +43,69 @@ use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+
+/// The inherited properties that are passed on to the SVG rasterizer.
+const INHERITED_PROPERTIES: [LonghandId; 13] = [
+    LonghandId::Color,
+    LonghandId::Fill,
+    LonghandId::FillOpacity,
+    LonghandId::FillRule,
+    LonghandId::Stroke,
+    LonghandId::StrokeDasharray,
+    LonghandId::StrokeDashoffset,
+    LonghandId::StrokeLinecap,
+    LonghandId::StrokeLinejoin,
+    LonghandId::StrokeMiterlimit,
+    LonghandId::StrokeOpacity,
+    LonghandId::StrokeWidth,
+    LonghandId::Visibility,
+];
+
+/// Serialize a color in a syntax that the SVG rasterizer understands.
+fn color_to_svg_attribute(style: &ComputedValues, color: &Color) -> String {
+    // Not resolved, because the content of a `<symbol>` takes the color of its `<use>` element.
+    if color.is_currentcolor() {
+        return "currentColor".to_owned();
+    }
+    style
+        .resolve_color(color)
+        .into_srgb_legacy()
+        .to_css_string()
+}
+
+fn paint_to_svg_attribute(style: &ComputedValues, paint: &SVGPaint) -> Option<String> {
+    match &paint.kind {
+        SVGPaintKind::None => Some("none".to_owned()),
+        SVGPaintKind::Color(color) => Some(color_to_svg_attribute(style, color)),
+        SVGPaintKind::PaintServer(url) => {
+            let id = url.url()?.fragment()?;
+            Some(match &paint.fallback {
+                SVGPaintFallback::Unset => format!("url(#{id})"),
+                SVGPaintFallback::None => format!("url(#{id}) none"),
+                SVGPaintFallback::Color(color) => {
+                    format!("url(#{id}) {}", color_to_svg_attribute(style, color))
+                },
+            })
+        },
+        SVGPaintKind::ContextFill | SVGPaintKind::ContextStroke => None,
+    }
+}
+
+/// The computed value of one of the [`INHERITED_PROPERTIES`] as an SVG presentation attribute,
+/// or `None` if the rasterizer has no such value.
+fn property_to_svg_attribute(style: &ComputedValues, property: LonghandId) -> Option<String> {
+    match property {
+        LonghandId::Color => Some(
+            style
+                .resolve_color(&Color::CurrentColor)
+                .into_srgb_legacy()
+                .to_css_string(),
+        ),
+        LonghandId::Fill => paint_to_svg_attribute(style, &style.slow_clone_fill()),
+        LonghandId::Stroke => paint_to_svg_attribute(style, &style.slow_clone_stroke()),
+        _ => Some(style.computed_value_to_string(PropertyDeclarationId::Longhand(property))),
+    }
+}
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
@@ -83,7 +150,21 @@ impl SVGSVGElement {
         )
     }
 
-    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+    /// Serialize this element for the rasterizer. Returns whether the result is a new source.
+    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) -> bool {
+        let source = self.serialize_subtree(cx);
+        let is_first_source = match &*self.cached_serialized_data_url.borrow() {
+            Some(old_source) if *old_source == source => return false,
+            old_source => old_source.is_none(),
+        };
+        if !is_first_source {
+            self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        }
+        *self.cached_serialized_data_url.borrow_mut() = Some(source);
+        true
+    }
+
+    fn serialize_subtree(&self, cx: &mut js::context::JSContext) -> Result<ServoUrl, ()> {
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
             cx,
@@ -98,24 +179,99 @@ impl SVGSVGElement {
             .is_err()
         {
             error!("Unable to clone SVG tree");
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+            return Err(());
         }
 
+        self.apply_computed_style_to_clone(cx, self.upcast(), &cloned_node);
         self.process_use_elements(cx, &cloned_node);
 
-        let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
-        };
+        let xml_source = cloned_node
+            .xml_serialize(TraversalScope::IncludeNode)
+            .map_err(|_| ())?;
 
         let xml_source: String = xml_source.into();
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
         let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
-        match ServoUrl::parse(&data_url) {
-            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
-            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
-        };
+        ServoUrl::parse(&data_url)
+            .map_err(|error| error!("Unable to parse serialized SVG data url: {error}"))
+    }
+
+    /// The rasterizer does not know the style sheets of the document, so write the computed style
+    /// of `original` and its descendants into the presentation attributes of their clones.
+    fn apply_computed_style_to_clone(&self, cx: &mut JSContext, original: &Node, clone: &Node) {
+        for (original, clone) in original
+            .traverse_preorder(ShadowIncluding::No)
+            .zip(clone.traverse_preorder(ShadowIncluding::No))
+        {
+            let (Some(original), Some(clone)) =
+                (original.downcast::<Element>(), clone.downcast::<Element>())
+            else {
+                continue;
+            };
+            if !original.is_svg_element() {
+                continue;
+            }
+            let Some(style) = original.style_without_reflow() else {
+                continue;
+            };
+
+            // The outermost element gets everything it inherits. Its own box already takes care
+            // of properties that are not inherited, such as `opacity`.
+            let is_outermost = original.upcast::<Node>() == self.upcast::<Node>();
+            let parent_style = if is_outermost {
+                None
+            } else {
+                original
+                    .upcast::<Node>()
+                    .GetParentElement()
+                    .and_then(|parent| parent.style_without_reflow())
+            };
+
+            let style_name = local_name!("style");
+            let mut inline_style = String::from(original.get_string_attribute(&style_name));
+            let mut attributes = vec![];
+            for property in INHERITED_PROPERTIES {
+                let name = LocalName::from(property.name());
+                let Some(value) = property_to_svg_attribute(&style, property) else {
+                    continue;
+                };
+                // Leave inherited values out. Otherwise the content of a `<symbol>` could not
+                // inherit from its `<use>` element.
+                let is_inherited = parent_style.as_ref().is_some_and(|parent_style| {
+                    property_to_svg_attribute(parent_style, property).as_ref() == Some(&value)
+                });
+                if !is_inherited || original.has_attribute(&name) || inline_style.contains(&*name) {
+                    attributes.push((name, value));
+                }
+            }
+
+            if !is_outermost {
+                attributes.push((
+                    local_name!("opacity"),
+                    style.computed_value_to_string(PropertyDeclarationId::Longhand(
+                        LonghandId::Opacity,
+                    )),
+                ));
+                let display = if style.get_box().display.is_none() {
+                    "none"
+                } else {
+                    "inline"
+                };
+                attributes.push((local_name!("display"), display.to_owned()));
+            }
+
+            // Inline style wins over presentation attributes, so extend it where there is some.
+            if inline_style.is_empty() {
+                for (name, value) in attributes {
+                    clone.set_string_attribute(cx, &name, value.into());
+                }
+            } else {
+                for (name, value) in attributes {
+                    inline_style.push_str(&format!(";{name}:{value}"));
+                }
+                clone.set_string_attribute(cx, &style_name, inline_style.into());
+            }
+        }
     }
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
@@ -168,6 +324,7 @@ impl SVGSVGElement {
             CloneChildrenFlag::CloneChildren,
             None,
         );
+        self.apply_computed_style_to_clone(cx, referenced_node, &cloned_node);
         let _ = root_node.AppendChild(cx, &cloned_node);
     }
 

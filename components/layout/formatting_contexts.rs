@@ -31,7 +31,10 @@ use crate::sizing::{
     self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
     SizeConstraint,
 };
-use crate::style_ext::{AspectRatio, ComputedValuesExt, Display, DisplayInside, LayoutStyle};
+use crate::style_ext::{
+    AspectRatio, ComputedValuesExt, Display, DisplayGeneratingBox, DisplayInside,
+    DisplayLayoutInternal, LayoutStyle,
+};
 use crate::table::Table;
 use crate::taffy::TaffyContainer;
 use crate::{ArcRefCell, PropagatedBoxTreeData};
@@ -155,6 +158,7 @@ impl IndependentFormattingContext {
             display.display_inside(),
             contents,
             self.propagated_data,
+            display == DisplayGeneratingBox::LayoutInternal(DisplayLayoutInternal::TableCell),
         );
 
         self.base.clear_fragments_and_dirty_fragment_cache();
@@ -177,6 +181,7 @@ impl IndependentFormattingContext {
             display_inside,
             contents,
             propagated_data,
+            false, /* is_table_cell */
         );
 
         let base = LayoutBoxBase::new(base_fragment_info, node_and_style_info.style.clone());
@@ -197,6 +202,7 @@ impl IndependentFormattingContext {
         display_inside: DisplayInside,
         contents: Contents,
         propagated_data: PropagatedBoxTreeData,
+        is_table_cell: bool,
     ) -> IndependentFormattingContextContents {
         let non_replaced_contents = match contents {
             Contents::Replaced(contents) => {
@@ -228,7 +234,7 @@ impl IndependentFormattingContext {
                     non_replaced_contents,
                     propagated_data,
                     is_list_item,
-                    false, /* is_table_cell */
+                    is_table_cell,
                 ))
             },
             DisplayInside::Grid => {

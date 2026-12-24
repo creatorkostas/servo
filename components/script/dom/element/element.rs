@@ -50,6 +50,7 @@ use selectors::sink::Push;
 use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+use style::computed_values::visibility::T as Visibility;
 use style::context::QuirksMode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::longhands::{
@@ -89,8 +90,8 @@ use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::{
-    ElementMethods, FullscreenOptions, GetHTMLOptions, ScrollIntoViewContainer,
-    ScrollLogicalPosition, ShadowRootInit,
+    CheckVisibilityOptions, ElementMethods, FullscreenOptions, GetHTMLOptions,
+    ScrollIntoViewContainer, ScrollLogicalPosition, ShadowRootInit,
 };
 use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNonNull;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
@@ -4010,6 +4011,47 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // "auto".
         let element_scroll_top = self.ScrollTop(cx) as f32;
         window.scroll_an_element(cx, self, x, element_scroll_top, behavior);
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-element-checkvisibility>
+    fn CheckVisibility(&self, cx: &mut JSContext, options: &CheckVisibilityOptions) -> bool {
+        // Step 1. If this does not have an associated box, return false.
+        // Descendants of `display: none` elements have no style at all.
+        let Some(style) = self.style(cx) else {
+            return false;
+        };
+        let display = style.get_box().display;
+        if display.is_none() || display.is_contents() {
+            return false;
+        }
+
+        // TODO: Step 2 and the `contentVisibilityAuto` option need `content-visibility`.
+
+        // Step 3. If either the opacityProperty or the checkOpacity dictionary members of options
+        // are true, and this, or an ancestor of this in the flat tree, has a computed opacity
+        // value of 0, return false.
+        if (options.opacityProperty || options.checkOpacity) &&
+            self.upcast::<Node>()
+                .inclusive_ancestors_in_flat_tree_unrooted(cx.no_gc())
+                .any(|node| {
+                    node.downcast::<Element>()
+                        .and_then(|element| element.style_without_reflow())
+                        .is_some_and(|style| style.slow_clone_opacity() == 0.0)
+                })
+        {
+            return false;
+        }
+
+        // Step 4. If either the visibilityProperty or the checkVisibilityCSS dictionary members of
+        // options are true, and this is invisible, return false.
+        if (options.visibilityProperty || options.checkVisibilityCSS) &&
+            style.get_inherited_box().visibility != Visibility::Visible
+        {
+            return false;
+        }
+
+        // Step 6. Return true.
+        true
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview>

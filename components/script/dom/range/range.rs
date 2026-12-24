@@ -397,24 +397,49 @@ impl Range {
         }
 
         let document = start.owner_doc();
-        let nodes: Vec<DomRoot<Node>> = {
-            let unrooted_end = end.as_unrooted(cx.no_gc());
-            start
-                .following_nodes_unrooted(
-                    cx.no_gc(),
-                    document.upcast::<Node>(),
-                    ShadowIncluding::No,
-                )
-                .take_while(|node| *node != *end)
-                .chain(iter::once(unrooted_end))
-                .map(|node| node.as_rooted())
-                .collect()
+        let first_node_after = |container: &Node, offset: u32| {
+            container.children().nth(offset as usize).or_else(|| {
+                container
+                    .following_nodes(document.upcast::<Node>(), ShadowIncluding::No)
+                    .next_skipping_children()
+            })
         };
+        let first_node = if start.is::<CharacterData>() {
+            Some(start)
+        } else {
+            first_node_after(&start, self.start_offset())
+        };
+        let Some(first_node) = first_node else {
+            return vec![];
+        };
+        let node_after_end = first_node_after(&end, self.end_offset());
+        let following_nodes =
+            first_node.following_nodes(document.upcast::<Node>(), ShadowIncluding::No);
 
-        nodes
-            .iter()
-            .flat_map(move |node| node.border_boxes(cx))
-            .collect()
+        let mut rects = vec![];
+        let mut selected_element: Option<DomRoot<Node>> = None;
+        for node in iter::once(first_node)
+            .chain(following_nodes)
+            .take_while(|node| Some(node) != node_after_end.as_ref())
+        {
+            // > For each element selected by the range, whose parent is not selected by the range,
+            // > include the list of DOMRect objects that invoking getClientRects() on the element
+            // > would result in.
+            let is_outermost_selected_element = node.is::<Element>() &&
+                !node.is_inclusive_ancestor_of(&end) &&
+                !selected_element
+                    .as_ref()
+                    .is_some_and(|selected| selected.is_ancestor_of(&node));
+            // > For each Text node selected or partially selected by the range [...] include
+            // > DOMRect objects
+            if is_outermost_selected_element || node.is::<Text>() {
+                rects.extend(node.border_boxes(cx));
+            }
+            if is_outermost_selected_element {
+                selected_element = Some(node);
+            }
+        }
+        rects
     }
 
     /// <https://dom.spec.whatwg.org/#concept-range-bp-set>

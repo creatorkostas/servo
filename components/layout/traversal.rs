@@ -192,6 +192,10 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         )
     };
 
+    if !element_damage.is_empty() {
+        queue_restyled_svg_for_serialization(layout_context, node);
+    }
+
     let has_dirty_descendants;
     #[expect(unsafe_code)]
     unsafe {
@@ -228,6 +232,34 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
     // Apply the calculated damage to this element (perhaps triggering box tree layout),
     // and propagate resulting damage to ancestors.
     damage_set.apply_damage(layout_context, layout_roots)
+}
+
+/// If the given restyled node belongs to an `<svg>` element that was already serialized for the
+/// rasterizer, ask script to serialize it again, as the source contains the computed style.
+#[expect(unsafe_code)]
+fn queue_restyled_svg_for_serialization(layout_context: &LayoutContext, node: ServoLayoutNode<'_>) {
+    let mut outermost_svg = None;
+    let mut maybe_node = Some(node);
+    while let Some(node) = maybe_node {
+        let is_svg_element = node
+            .as_element()
+            .is_some_and(|element| unsafe { element.dangerous_style_element() }.is_svg_element());
+        if !is_svg_element {
+            break;
+        }
+        if let Some(svg_data) = node.as_svg() {
+            outermost_svg = Some((node, svg_data));
+        }
+        maybe_node = unsafe { node.dangerous_flat_tree_parent() };
+    }
+
+    if let Some((svg, svg_data)) = outermost_svg &&
+        svg_data.source.is_some()
+    {
+        layout_context
+            .image_resolver
+            .queue_svg_element_for_serialization(svg);
+    }
 }
 
 enum BoxDamageAction<'a> {
