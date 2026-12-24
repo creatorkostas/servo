@@ -2004,6 +2004,21 @@ fn spawn_stale_while_revalidate(
     });
 }
 
+/// Whether the connection just closed. Some servers end a body that way, so what arrived counts
+/// as all of it.
+fn is_unclean_close(error: &std::io::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if let Some(error) = error.downcast_ref::<std::io::Error>() &&
+            error.kind() == std::io::ErrorKind::UnexpectedEof
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 /// Wait for a cached response from channel.
 /// Happens when a fetch gets a cache hit, and the resource is pending completion from the network.
 async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut Option<Response>) {
@@ -2479,6 +2494,11 @@ async fn http_network_fetch(
                     let mut body = response_body2.lock();
 
                     *body = ResponseBody::Done(vec![]);
+                } else if error.kind() != std::io::ErrorKind::Interrupted &&
+                    !is_unclean_close(&error)
+                {
+                    let error = NetworkError::HttpError(error.to_string());
+                    let _ = done_sender3.send(Data::Error(error));
                 }
                 debug!("finished response for {:?}", url2);
                 let mut body = response_body2.lock();

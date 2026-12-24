@@ -384,6 +384,8 @@ struct Worker {
     media_source: bool,
     /// Whether the engine is out of data.
     waiting: bool,
+    /// Whether a seek ended that was not reported yet.
+    seeked: bool,
     reported: Option<PlaybackState>,
     last_position: Instant,
     /// Media Foundation's count of dropped frames, which starts again after a seek.
@@ -408,7 +410,7 @@ impl Worker {
                     Err(TryRecvError::Empty) => None,
                     Err(TryRecvError::Disconnected) => break,
                 }
-            } else if playing {
+            } else if playing || self.seeked {
                 match messages.recv_timeout(POSITION_INTERVAL) {
                     Ok(message) => Some(message),
                     Err(RecvTimeoutError::Timeout) => None,
@@ -422,9 +424,17 @@ impl Worker {
             };
             match message {
                 Some(Message::Stop) => break,
-                Some(Message::Event(event)) => self.handle(event),
+                Some(Message::Event(event)) => {
+                    self.handle(event);
+                    if self.seeked {
+                        self.finish_seek();
+                    }
+                },
                 Some(Message::Wake) => {},
                 None => {
+                    if self.seeked {
+                        self.finish_seek();
+                    }
                     if ticking {
                         self.tick();
                     }
@@ -496,6 +506,21 @@ impl Worker {
             self.send(PlayerEvent::PositionChanged(unsafe {
                 engine.GetCurrentTime()
             }));
+        }
+    }
+
+    fn finish_seek(&mut self) {
+        let mut seek = self.shared.seek.lock().unwrap();
+        // The event can come a little early, or belong to a seek that a newer one replaced.
+        if unsafe { self.shared.engine.0.IsSeeking() }.as_bool() {
+            return;
+        }
+        let position = seek.take();
+        drop(seek);
+        self.seeked = false;
+        if let Some(position) = position {
+            self.send(PlayerEvent::SeekDone(position));
+            self.report_state(true);
         }
     }
 
@@ -575,17 +600,7 @@ impl Worker {
             },
             MF_MEDIA_ENGINE_EVENT_SEEKED => {
                 self.shared.wants_frame.store(true, Ordering::Relaxed);
-                let mut seek = self.shared.seek.lock().unwrap();
-                // A newer seek also ends the older one.
-                if unsafe { self.shared.engine.0.IsSeeking() }.as_bool() {
-                    return;
-                }
-                let position = seek.take();
-                drop(seek);
-                if let Some(position) = position {
-                    self.send(PlayerEvent::SeekDone(position));
-                    self.report_state(true);
-                }
+                self.seeked = true;
             },
             MF_MEDIA_ENGINE_EVENT_ENDED => {
                 self.send(PlayerEvent::PositionChanged(self.shared.duration()));
@@ -675,6 +690,7 @@ impl MediaFoundationPlayer {
             has_video: false,
             media_source: source.is_some(),
             waiting: true,
+            seeked: false,
             reported: None,
             last_position: Instant::now(),
             last_dropped: 0,

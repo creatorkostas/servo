@@ -4297,8 +4297,15 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
     ) {
         let element = self.element.root();
 
+        // The player asks for the rest when the connection broke and the server can go on from there.
+        let can_go_on = element
+            .current_fetch_context
+            .borrow()
+            .as_ref()
+            .is_some_and(|context| context.is_seekable());
+
         // <https://html.spec.whatwg.org/multipage/#media-data-processing-steps-list>
-        if status.is_ok() && self.fetched_content_length != 0 {
+        if (status.is_ok() || can_go_on) && self.fetched_content_length != 0 {
             // => "Once the entire media resource has been fetched..."
 
             // There are no more chunks of the response body forthcoming, so we can
