@@ -991,7 +991,7 @@ impl Painter {
             }],
         );
 
-        self.generate_frame(&mut transaction, RenderReasons::APZ);
+        // Script asks for the frame itself, after everything else it changed.
         self.send_transaction(transaction);
     }
 
