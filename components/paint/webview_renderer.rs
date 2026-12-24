@@ -175,6 +175,11 @@ impl WebViewRenderer {
     }
 
     fn hit_test(&self, webrender_api: &RenderApi, point: DevicePoint) -> Vec<PaintHitTestResult> {
+        // The point is relative to this `WebView`, which may be one of several in the scene.
+        let point = point + self.rect.min.to_vector();
+        if !self.rect.contains(point) {
+            return vec![];
+        }
         Painter::hit_test_at_point_with_api_and_document(
             webrender_api,
             self.webrender_document,

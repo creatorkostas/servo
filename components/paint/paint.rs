@@ -739,6 +739,14 @@ impl Paint {
             .set_screen_size(webview_id, new_size);
     }
 
+    pub fn set_webview_rect(&self, webview_id: WebViewId, new_rect: DeviceRect) {
+        if self.shutdown_state() != ShutdownState::NotShuttingDown {
+            return;
+        }
+        self.painter_mut(webview_id.into())
+            .set_webview_rect(webview_id, new_rect);
+    }
+
     pub fn set_page_zoom(&self, webview_id: WebViewId, new_zoom: f32) {
         if self.shutdown_state() != ShutdownState::NotShuttingDown {
             return;

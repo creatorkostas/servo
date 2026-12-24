@@ -45,7 +45,7 @@ use webrender::{
     ShaderPrecacheFlags, Transaction, UploadMethod,
 };
 use webrender_api::units::{
-    DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D, WorldPoint,
+    DevicePixel, DevicePoint, DeviceRect, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D, WorldPoint,
 };
 use webrender_api::{
     self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
@@ -683,14 +683,6 @@ impl Painter {
 
         let root_reference_frame = SpatialId::root_reference_frame(root_pipeline);
 
-        let viewport_size = self.rendering_context.size2d().to_f32().to_untyped();
-        let viewport_rect = LayoutRect::from_origin_and_size(
-            LayoutPoint::zero(),
-            LayoutSize::from_untyped(viewport_size),
-        );
-
-        let root_clip_id = builder.define_clip_rect(root_reference_frame, viewport_rect);
-        let clip_chain_id = builder.define_clip_chain(None, [root_clip_id]);
         for webview_renderer in self.webview_renderers.values() {
             if webview_renderer.hidden() {
                 continue;
@@ -699,6 +691,11 @@ impl Painter {
                 continue;
             };
 
+            // Each `WebView` is clipped to its own part of the `RenderingContext`.
+            let webview_rect = LayoutRect::from_untyped(&webview_renderer.rect.to_untyped());
+            let clip_id = builder.define_clip_rect(root_reference_frame, webview_rect);
+            let clip_chain_id = builder.define_clip_chain(None, [clip_id]);
+
             let transform = webview_renderer.root_transform();
             let property_binding = PropertyBinding::Binding(
                 webview_renderer.pinch_zoom_property_binding_key(),
@@ -706,7 +703,7 @@ impl Painter {
             );
 
             let webview_reference_frame = builder.push_reference_frame(
-                LayoutPoint::zero(),
+                webview_rect.min,
                 root_reference_frame,
                 TransformStyle::Flat,
                 property_binding,
@@ -717,11 +714,15 @@ impl Painter {
                 },
             );
 
-            let scaled_webview_rect = webview_renderer.rect /
+            let scaled_webview_size = webview_renderer.rect.size() /
                 webview_renderer.device_pixels_per_page_pixel_not_including_pinch_zoom();
+            let scaled_webview_rect = LayoutRect::from_origin_and_size(
+                LayoutPoint::zero(),
+                LayoutSize::from_untyped(scaled_webview_size.to_untyped()),
+            );
             builder.push_iframe(
-                LayoutRect::from_untyped(&scaled_webview_rect.to_untyped()),
-                LayoutRect::from_untyped(&scaled_webview_rect.to_untyped()),
+                scaled_webview_rect,
+                scaled_webview_rect,
                 &SpaceAndClipInfo {
                     spatial_id: webview_reference_frame,
                     clip_chain_id,
@@ -1399,11 +1400,17 @@ impl Painter {
         if let Err(error) = self.rendering_context.make_current() {
             error!("Failed to make the rendering context current: {error:?}");
         }
+        let old_size = self.rendering_context.size2d().to_f32();
+        let old_viewport_rect = Rect::from(old_size).to_box2d();
         self.rendering_context.resize(new_size);
 
         let new_size = Size2D::new(new_size.width as f32, new_size.height as f32);
         let new_viewport_rect = Rect::from(new_size).to_box2d();
         for webview_renderer in self.webview_renderers.values_mut() {
+            // A `WebView` that was given its own part of the `RenderingContext` keeps it.
+            if webview_renderer.rect != old_viewport_rect {
+                continue;
+            }
             webview_renderer.set_rect(new_viewport_rect);
             webview_renderer.webview.notify_viewport_updated();
         }
@@ -1412,6 +1419,18 @@ impl Painter {
         transaction.set_document_view(new_viewport_rect.to_i32());
         self.send_transaction(transaction);
 
+        self.send_root_pipeline_display_list();
+        self.set_needs_repaint(RepaintReason::Resize);
+    }
+
+    pub(crate) fn set_webview_rect(&mut self, webview_id: WebViewId, new_rect: DeviceRect) {
+        let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
+            return;
+        };
+        if !webview_renderer.set_rect(new_rect) {
+            return;
+        }
+        webview_renderer.webview.notify_viewport_updated();
         self.send_root_pipeline_display_list();
         self.set_needs_repaint(RepaintReason::Resize);
     }
@@ -1445,7 +1464,8 @@ impl Painter {
                         if !event.is_compatibility_event_for_touch {
                             let event_point = event
                                 .point
-                                .as_device_point(webview_renderer.device_pixels_per_page_pixel());
+                                .as_device_point(webview_renderer.device_pixels_per_page_pixel()) +
+                                webview_renderer.rect.min.to_vector();
                             self.last_mouse_move_position = Some(event_point);
                         }
                     },

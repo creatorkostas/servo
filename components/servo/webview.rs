@@ -34,7 +34,7 @@ use servo_geometry::DeviceIndependentPixel;
 use servo_url::ServoUrl;
 use style_traits::CSSPixel;
 use url::Url;
-use webrender_api::units::{DeviceIntRect, DevicePixel, DevicePoint, DeviceSize};
+use webrender_api::units::{DeviceIntRect, DevicePixel, DevicePoint, DeviceRect, DeviceSize};
 
 use crate::clipboard_delegate::{ClipboardDelegate, DefaultClipboardDelegate};
 #[cfg(feature = "gamepad")]
@@ -479,6 +479,12 @@ impl WebView {
         self.servo()
             .paint()
             .resize_rendering_context(self.id(), new_size);
+    }
+
+    /// Give this [`WebView`] its own part of its [`RenderingContext`], so several can be visible
+    /// next to each other. Input event points stay relative to the [`WebView`].
+    pub fn set_rect(&self, new_rect: DeviceRect) {
+        self.servo().paint().set_webview_rect(self.id(), new_rect);
     }
 
     /// Get the HiDPI scale factor for this [`WebView`].
