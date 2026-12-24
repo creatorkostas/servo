@@ -263,6 +263,7 @@ impl DisplayListBuilder<'_> {
 
         // Clear any caret color from previous display list constructions.
         builder.paint_info.caret_property_binding = None;
+        builder.paint_info.animated_opacities.clear();
 
         builder.add_all_spatial_nodes();
 
@@ -343,7 +344,12 @@ impl DisplayListBuilder<'_> {
                         info.origin,
                         *parent_spatial_node_id,
                         info.transform_style,
-                        PropertyBinding::Value(*info.transform.to_transform()),
+                        match info.transform_binding {
+                            Some(binding) => {
+                                PropertyBinding::Binding(binding, *info.transform.to_transform())
+                            },
+                            None => PropertyBinding::Value(*info.transform.to_transform()),
+                        },
                         info.kind,
                     );
                     self.wr().pop_reference_frame();
@@ -541,10 +547,19 @@ impl DisplayListBuilder<'_> {
                     .map(|filter| FilterToWebRender::to_webrender(filter, &style))
                     .collect();
                 if effects.opacity != 1.0 {
-                    filters.push(wr::FilterOp::Opacity(
-                        effects.opacity.into(),
-                        effects.opacity,
-                    ));
+                    let mut opacity = PropertyBinding::Value(effects.opacity);
+                    if let Some(rare_data) = fragment.rare_data.get() {
+                        let mut rare_data = rare_data.borrow_mut();
+                        rare_data.opacity_binding = std::mem::take(&mut rare_data.opacity_changed)
+                            .then(new_property_binding_key);
+                        if let Some(binding) = rare_data.opacity_binding {
+                            opacity = PropertyBinding::Binding(binding, effects.opacity);
+                            self.paint_info
+                                .animated_opacities
+                                .push((binding, effects.opacity));
+                        }
+                    }
+                    filters.push(wr::FilterOp::Opacity(opacity, effects.opacity));
                 }
             },
             // WebRender only needs a stacking context at the root when the root stacking

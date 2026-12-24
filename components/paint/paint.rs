@@ -503,6 +503,16 @@ impl Paint {
                     );
                 }
             },
+            PaintMessage::UpdateAnimatedValues {
+                webview_id,
+                pipeline_id,
+                transforms,
+                opacities,
+            } => {
+                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                    painter.update_animated_values(webview_id, pipeline_id, transforms, opacities);
+                }
+            },
             PaintMessage::GenerateFrame(painter_ids) => {
                 for painter_id in painter_ids {
                     if let Some(mut painter) = self.maybe_painter_mut(painter_id) {

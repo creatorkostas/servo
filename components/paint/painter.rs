@@ -33,7 +33,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::Epoch;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{GenericReceiver, GenericSharedMemory};
-use servo_base::id::{PainterId, PipelineId, WebViewId};
+use servo_base::id::{PainterId, PipelineId, ScrollTreeNodeId, WebViewId};
 use servo_base::threadboost::{BoostAffinity, ThreadPriority};
 use servo_config::{opts, pref};
 use servo_constellation_traits::{EmbedderToConstellationMessage, PaintMetricEvent};
@@ -45,7 +45,8 @@ use webrender::{
     ShaderPrecacheFlags, Transaction, UploadMethod,
 };
 use webrender_api::units::{
-    DevicePixel, DevicePoint, DeviceRect, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D, WorldPoint,
+    DevicePixel, DevicePoint, DeviceRect, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform,
+    LayoutVector2D, WorldPoint,
 };
 use webrender_api::{
     self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
@@ -652,7 +653,7 @@ impl Painter {
     fn add_dynamic_properties_to_transaction(&self, transaction: &mut Transaction) {
         transaction.reset_dynamic_properties();
         let colors = self.web_content_animator.values(&self.webview_renderers);
-        let transforms: Vec<_> = self
+        let mut transforms: Vec<_> = self
             .webview_renderers
             .values()
             .filter_map(|webview_renderer| {
@@ -665,9 +666,26 @@ impl Painter {
                 })
             })
             .collect();
+        let mut floats = Vec::new();
+        for webview_renderer in self.webview_renderers.values() {
+            for details in webview_renderer.pipelines.values() {
+                transforms.extend(
+                    details
+                        .scroll_tree
+                        .animated_transforms()
+                        .map(|(_, key, value)| PropertyValue { key, value }),
+                );
+                floats.extend(
+                    details
+                        .animated_opacities
+                        .iter()
+                        .map(|&(key, value)| PropertyValue { key, value }),
+                );
+            }
+        }
         transaction.append_dynamic_properties(DynamicProperties {
             transforms,
-            floats: Vec::new(),
+            floats,
             colors,
         });
     }
@@ -1029,6 +1047,35 @@ impl Painter {
             .display_list_epoch = Some(Epoch(epoch.0));
     }
 
+    /// Give WebRender new transforms and opacities for its current display list of a pipeline. Script
+    /// asks for the frame that shows them.
+    pub(crate) fn update_animated_values(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        transforms: Vec<(
+            ScrollTreeNodeId,
+            PropertyBindingKey<LayoutTransform>,
+            LayoutTransform,
+        )>,
+        opacities: Vec<(PropertyBindingKey<f32>, f32)>,
+    ) {
+        let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
+            return warn!("Could not find WebView for animated values.");
+        };
+        let details = webview_renderer.ensure_pipeline_details(pipeline_id);
+        for (id, binding, transform) in transforms {
+            details
+                .scroll_tree
+                .set_animated_transform(id, binding, transform);
+        }
+        details.animated_opacities = opacities;
+
+        let mut transaction = Transaction::new();
+        self.add_dynamic_properties_to_transaction(&mut transaction);
+        self.send_transaction(transaction);
+    }
+
     #[servo_tracing::instrument(skip_all)]
     pub(crate) fn handle_new_display_list(
         &mut self,
@@ -1109,6 +1156,11 @@ impl Painter {
             &self.web_content_animator,
         );
 
+        details.animated_opacities = display_list_info.animated_opacities;
+        // WebRender prefers the last value it was given to the one in the display list.
+        let has_animated_values = !details.animated_opacities.is_empty() ||
+            details.scroll_tree.animated_transforms().next().is_some();
+
         let mut transaction = Transaction::new();
         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
         if is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel() {
@@ -1116,6 +1168,9 @@ impl Painter {
         }
 
         transaction.set_display_list(epoch, (pipeline_id, built_display_list));
+        if has_animated_values {
+            self.add_dynamic_properties_to_transaction(&mut transaction);
+        }
 
         self.update_transaction_with_all_scroll_offsets(&mut transaction);
         self.send_transaction(transaction);

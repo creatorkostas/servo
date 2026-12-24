@@ -15,7 +15,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use servo_base::Epoch;
-use servo_base::id::{PainterId, PipelineId, WebViewId};
+use servo_base::id::{PainterId, PipelineId, ScrollTreeNodeId, WebViewId};
 use smallvec::SmallVec;
 use strum::IntoStaticStr;
 use style_traits::CSSPixel;
@@ -38,12 +38,12 @@ use servo_base::generic_channel::{
     self, GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendError,
 };
 pub use webrender_api::ExternalImageSource;
-use webrender_api::units::{DevicePixel, LayoutVector2D, TexelRect};
+use webrender_api::units::{DevicePixel, LayoutTransform, LayoutVector2D, TexelRect};
 use webrender_api::{
     BuiltDisplayList, BuiltDisplayListDescriptor, ExternalImage, ExternalImageData,
     ExternalImageHandler, ExternalImageId, ExternalScrollId, FontInstanceFlags, FontInstanceKey,
     FontKey, ImageData, ImageDescriptor, ImageKey, NativeFontHandle,
-    PipelineId as WebRenderPipelineId,
+    PipelineId as WebRenderPipelineId, PropertyBindingKey,
 };
 
 use crate::viewport_description::ViewportDescription;
@@ -134,6 +134,22 @@ pub enum PaintMessage {
         display_list_info_receiver: GenericReceiver<PaintDisplayListInfo>,
         /// A [`GenericReceiver`] used to send the serialized  version of `DisplayListPayload.
         display_list_data_receiver: GenericReceiver<SerializableDisplayListPayload>,
+    },
+    /// Give new values to the transforms and opacities that change over time in the current
+    /// display list of the given pipeline.
+    UpdateAnimatedValues {
+        /// The [`WebViewId`] that the pipeline belongs to.
+        webview_id: WebViewId,
+        /// The [`PipelineId`] of the `Pipeline` to update.
+        pipeline_id: PipelineId,
+        /// The new transforms of reference frames in the scroll tree.
+        transforms: Vec<(
+            ScrollTreeNodeId,
+            PropertyBindingKey<LayoutTransform>,
+            LayoutTransform,
+        )>,
+        /// The new opacities.
+        opacities: Vec<(PropertyBindingKey<f32>, f32)>,
     },
     /// Ask the renderer to generate a frame for the current set of display lists
     /// from the given `PainterId`s that have been sent to the renderer.
@@ -320,6 +336,24 @@ impl CrossProcessPaintApi {
             epoch,
         }) {
             warn!("Error updating epoch for pipeline: {error:?}");
+        }
+    }
+
+    /// Give new values to the transforms and opacities that change over time in the current
+    /// display list of the given pipeline.
+    pub fn update_animated_values(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        paint_info: &PaintDisplayListInfo,
+    ) {
+        if let Err(error) = self.0.send(PaintMessage::UpdateAnimatedValues {
+            webview_id,
+            pipeline_id,
+            transforms: paint_info.scroll_tree.animated_transforms().collect(),
+            opacities: paint_info.animated_opacities.clone(),
+        }) {
+            warn!("Error updating animated values: {error:?}");
         }
     }
 

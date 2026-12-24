@@ -12,7 +12,9 @@ use servo_base::Epoch;
 use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, ScrollTreeNodeId};
 use style_traits::CSSPixel;
 use webrender_api::units::{DevicePixel, LayoutRect};
-use webrender_api::{Epoch as WebRenderEpoch, PipelineId as WebRenderPipelineId};
+use webrender_api::{
+    Epoch as WebRenderEpoch, PipelineId as WebRenderPipelineId, PropertyBindingKey,
+};
 
 use crate::painter::PaintMetricState;
 use crate::web_content_animation::PipelineAnimations;
@@ -76,6 +78,10 @@ pub(crate) struct PipelineDetails {
     /// Note: This does not manage animations and transitions from CSS or for user input
     /// interaction.
     pub animations: PipelineAnimations,
+
+    /// The current values of opacities that are changing over time. Transforms are in the
+    /// `scroll_tree`.
+    pub animated_opacities: Vec<(PropertyBindingKey<f32>, f32)>,
 }
 
 impl PipelineDetails {
@@ -107,6 +113,7 @@ impl PipelineDetails {
             exited: PipelineExitSource::empty(),
             display_list_epoch: None,
             animations: Default::default(),
+            animated_opacities: Default::default(),
         }
     }
 

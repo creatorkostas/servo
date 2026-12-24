@@ -3,15 +3,19 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use layout_api::{
     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
 };
-use script::layout_dom::ServoLayoutNode;
+use script::layout_dom::{ServoDangerousStyleElement, ServoLayoutNode};
+use servo_arc::Arc as ServoArc;
 use style::context::{SharedStyleContext, StyleContext};
 use style::dom::{NodeInfo, TElement, TNode};
-use style::selector_parser::RestyleDamage;
+use style::properties::ComputedValues;
+use style::selector_parser::{PseudoElement, RestyleDamage};
 use style::traversal::{DomTraversal, recalc_style_at};
+use style::values::specified::box_::DisplayInside;
 
 use crate::BoxTree;
 use crate::context::LayoutContext;
@@ -59,6 +63,15 @@ where
             element_data.damage = RestyleDamage::reconstruct();
         }
 
+        // The styles that boxes do not have themselves.
+        const TEXT_PSEUDOS: [PseudoElement; 3] = [
+            PseudoElement::Selection,
+            PseudoElement::FirstLetter,
+            PseudoElement::FirstLine,
+        ];
+        let old_text_styles =
+            TEXT_PSEUDOS.map(|pseudo| element_data.styles.pseudos.get(&pseudo).cloned());
+
         recalc_style_at(
             self,
             context,
@@ -66,6 +79,29 @@ where
             &mut element_data,
             note_child,
         );
+
+        let text_styles_changed = || {
+            TEXT_PSEUDOS
+                .iter()
+                .zip(&old_text_styles)
+                .any(
+                    |(pseudo, old_style)| match (old_style, element_data.styles.pseudos.get(pseudo)) {
+                        (Some(old), Some(new)) => {
+                            !ServoArc::ptr_eq(old, new) &&
+                                !RestyleDamage::compute_style_difference::<E>(old, new)
+                                    .damage
+                                    .is_empty()
+                        },
+                        (None, None) => false,
+                        _ => true,
+                    },
+                )
+        };
+        if !self.context.text_styles_changed.load(Ordering::Relaxed) && text_styles_changed() {
+            self.context
+                .text_styles_changed
+                .store(true, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -192,8 +228,13 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         )
     };
 
-    if !element_damage.is_empty() {
-        queue_restyled_svg_for_serialization(layout_context, node);
+    if !element_damage.is_empty() &&
+        (queue_restyled_svg_for_serialization(layout_context, node) || is_display_none)
+    {
+        layout_context
+            .animated_changes
+            .lock()
+            .needs_new_display_list = true;
     }
 
     let has_dirty_descendants;
@@ -236,8 +277,12 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
 
 /// If the given restyled node belongs to an `<svg>` element that was already serialized for the
 /// rasterizer, ask script to serialize it again, as the source contains the computed style.
+/// Returns whether that was necessary.
 #[expect(unsafe_code)]
-fn queue_restyled_svg_for_serialization(layout_context: &LayoutContext, node: ServoLayoutNode<'_>) {
+fn queue_restyled_svg_for_serialization(
+    layout_context: &LayoutContext,
+    node: ServoLayoutNode<'_>,
+) -> bool {
     let mut outermost_svg = None;
     let mut maybe_node = Some(node);
     while let Some(node) = maybe_node {
@@ -259,7 +304,24 @@ fn queue_restyled_svg_for_serialization(layout_context: &LayoutContext, node: Se
         layout_context
             .image_resolver
             .queue_svg_element_for_serialization(svg);
+        return true;
     }
+    false
+}
+
+/// Whether the difference between two styles is at most in transforms and opacity.
+fn only_transform_or_opacity_changed(old: &ComputedValues, new: &ComputedValues) -> bool {
+    let mut new = new.clone();
+    let old_box = old.get_box();
+    let new_box = new.mutate_box();
+    new_box.transform = old_box.transform.clone();
+    new_box.rotate = old_box.rotate.clone();
+    new_box.scale = old_box.scale.clone();
+    new_box.translate = old_box.translate.clone();
+    new.mutate_effects().opacity = old.get_effects().opacity;
+    RestyleDamage::compute_style_difference::<ServoDangerousStyleElement>(old, &new)
+        .damage
+        .is_empty()
 }
 
 enum BoxDamageAction<'a> {
@@ -474,7 +536,20 @@ impl<'a> ElementDamageSet<'a> {
                 // In this case the node's fragments are preserved, but it or one of its descendants
                 // had scrollable overflow damage, which means that scrollable overflow should be
                 // cleared. This causes it to be recalculated the next time it's queried.
+                let mut animated_changes = layout_context.animated_changes.lock();
                 self.node.with_layout_box_base_including_pseudos(|base| {
+                    for fragment in base.fragments().iter() {
+                        if let Some(fragment) = fragment.retrieve_box_fragment() &&
+                            fragment.generated_scroll_tree_node_id().is_some()
+                        {
+                            match fragment.cached_scrollable_overflow() {
+                                Some(overflow) => animated_changes
+                                    .scroll_containers
+                                    .push((Arc::clone(&*fragment), overflow)),
+                                None => animated_changes.needs_new_display_list = true,
+                            }
+                        }
+                    }
                     base.clear_scrollable_overflow_all_on_fragments();
                 });
                 only_layout_mode_damage
@@ -486,10 +561,57 @@ impl<'a> ElementDamageSet<'a> {
         // we run fragment tree layout, we need to update any preserved layout data
         // structures' style references.
         if !self.on_element.is_empty() && !will_rebuild_box {
-            self.node.repair_style(&layout_context.style_context);
+            self.repair_style(layout_context);
         }
 
         damage_for_parent
+    }
+
+    /// Update the style references of preserved boxes and fragments, and note whether anything
+    /// other than transforms and opacity changed.
+    fn repair_style(&self, layout_context: &LayoutContext<'_>) {
+        let mut animated_changes = layout_context.animated_changes.lock();
+        if animated_changes.needs_new_display_list {
+            self.node.repair_style(&layout_context.style_context);
+            return;
+        }
+
+        let mut old_styles = Vec::new();
+        self.node
+            .with_layout_box_base_including_pseudos(|base| old_styles.push(base.style.clone()));
+        self.node.repair_style(&layout_context.style_context);
+
+        // Everything that is painted with the style of this element must be in the boxes that are
+        // compared below.
+        let mut supported = !old_styles.is_empty() &&
+            self.node.as_element().is_some_and(|element| {
+                let display = element.element_data().styles.primary().get_box().display;
+                !display.is_contents() && display.inside() != DisplayInside::Table
+            });
+
+        let mut old_styles = old_styles.into_iter();
+        self.node.with_layout_box_base_including_pseudos(|base| {
+            let Some(old_style) = old_styles.next().filter(|_| supported) else {
+                supported = false;
+                return;
+            };
+            if ServoArc::ptr_eq(&old_style, &base.style) {
+                return;
+            }
+            supported = only_transform_or_opacity_changed(&old_style, &base.style);
+            if !supported {
+                return;
+            }
+            for fragment in base.fragments().iter() {
+                match fragment.retrieve_box_fragment() {
+                    Some(fragment) => animated_changes
+                        .fragments
+                        .push((Arc::clone(&*fragment), old_style.clone())),
+                    None => supported = false,
+                }
+            }
+        });
+        animated_changes.needs_new_display_list = !supported;
     }
 
     fn box_damage_action(&self) -> BoxDamageAction<'a> {

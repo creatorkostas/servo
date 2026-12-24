@@ -19,7 +19,9 @@ use servo_base::id::{ContainerTimingID, LCPCandidateID, ScrollTreeNodeId};
 use servo_base::print_tree::PrintTree;
 use servo_geometry::FastLayoutTransform;
 use style::values::specified::Overflow;
-use webrender_api::units::{LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
+use webrender_api::units::{
+    LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
+};
 use webrender_api::{
     ColorF, ExternalScrollId, PipelineId, PropertyBindingKey, ReferenceFrameKind, ScrollLocation,
     SpatialId, StickyOffsetBounds, TransformStyle,
@@ -218,6 +220,9 @@ pub struct ReferenceFrameNodeInfo {
     pub transform_style: TransformStyle,
     pub transform: FastLayoutTransform,
     pub kind: ReferenceFrameKind,
+    /// If the transform is changing over time, the key that allows giving WebRender a new
+    /// value without sending a new display list.
+    pub transform_binding: Option<PropertyBindingKey<LayoutTransform>>,
 }
 
 /// Data stored for nodes in the [ScrollTree] that actually scroll,
@@ -686,6 +691,49 @@ impl ScrollTree {
         })
     }
 
+    /// Change the transform of a reference frame with a `transform_binding`. Returns false if
+    /// there is no reference frame with this id and binding.
+    pub fn set_animated_transform(
+        &mut self,
+        id: ScrollTreeNodeId,
+        binding: PropertyBindingKey<LayoutTransform>,
+        transform: LayoutTransform,
+    ) -> bool {
+        match self.nodes.get_mut(id.index).map(|node| &mut node.info) {
+            Some(SpatialTreeNodeInfo::ReferenceFrame(info))
+                if info.transform_binding == Some(binding) =>
+            {
+                info.transform = transform.into();
+            },
+            _ => return false,
+        }
+        self.get_node(id)
+            .invalidate_cached_transforms(self, true /* ancestors_invalid */);
+        true
+    }
+
+    /// All transforms that are changing over time, with their current values.
+    pub fn animated_transforms(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            ScrollTreeNodeId,
+            PropertyBindingKey<LayoutTransform>,
+            LayoutTransform,
+        ),
+    > + '_ {
+        self.nodes.iter().enumerate().filter_map(|(index, node)| {
+            let SpatialTreeNodeInfo::ReferenceFrame(info) = &node.info else {
+                return None;
+            };
+            Some((
+                ScrollTreeNodeId { index },
+                info.transform_binding?,
+                *info.transform.to_transform(),
+            ))
+        })
+    }
+
     /// Find a transformation that can convert a point in the node coordinate system to a
     /// point in the root coordinate system.
     pub fn cumulative_node_to_root_transform(
@@ -1068,6 +1116,10 @@ pub struct PaintDisplayListInfo {
     /// If this display list contains a blinking caret, this value will be filled with its animation
     /// key and original color value so that the painter can animate the caret.
     pub caret_property_binding: Option<(PropertyBindingKey<ColorF>, ColorF)>,
+
+    /// The current values of opacities that are changing over time. New values can be given to
+    /// WebRender without sending a new display list. Transforms are in the `scroll_tree`.
+    pub animated_opacities: Vec<(PropertyBindingKey<f32>, f32)>,
 }
 
 impl PaintDisplayListInfo {
@@ -1090,6 +1142,7 @@ impl PaintDisplayListInfo {
                 transform_style: TransformStyle::Flat,
                 transform: FastLayoutTransform::identity(),
                 kind: ReferenceFrameKind::default(),
+                transform_binding: None,
             }),
         );
         let root_scroll_node_id = scroll_tree.add_scroll_tree_node(
@@ -1123,6 +1176,7 @@ impl PaintDisplayListInfo {
             paint_timing_report: PaintTimingReport::default(),
             paint_timing_info: PaintTimingInfo::now(),
             caret_property_binding: Default::default(),
+            animated_opacities: Default::default(),
         }
     }
 

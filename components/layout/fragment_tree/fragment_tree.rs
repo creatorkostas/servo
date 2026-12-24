@@ -83,6 +83,13 @@ impl FragmentTree {
         scrollable_overflow
     }
 
+    /// Calculate the scrollable overflow again after a descendant's was cleared. Returns whether it
+    /// is still the same.
+    pub(crate) fn recalculate_scrollable_overflow(&self) -> bool {
+        let old_scrollable_overflow = self.scrollable_overflow.take();
+        old_scrollable_overflow == Some(self.scrollable_overflow())
+    }
+
     pub(crate) fn clear_scrollable_overflow(&self) {
         self.scrollable_overflow.set(None);
     }

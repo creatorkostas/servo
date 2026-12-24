@@ -8,6 +8,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use accesskit::{ActionRequest, Node};
@@ -41,7 +42,7 @@ use profile_traits::time::{
     self as profile_time, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
 };
 use profile_traits::{path, time_profile};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script::HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
 use script::layout_dom::{
     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
@@ -54,7 +55,7 @@ use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::pref;
 use servo_url::ServoUrl;
-use style::animation::DocumentAnimationSet;
+use style::animation::{AnimationSetKey, DocumentAnimationSet};
 use style::context::{
     QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
 };
@@ -89,7 +90,7 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
-use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
+use crate::context::{AnimatedChanges, CachedImageOrError, ImageResolver, LayoutContext};
 use crate::display_list::{
     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
 };
@@ -186,6 +187,13 @@ pub struct LayoutThread {
     /// layout requests a display list, it is produced unconditionally, even when the
     /// layout trees remain the same.
     need_new_display_list: Cell<bool>,
+
+    /// Whether transforms or opacities of the current display list were changed since `Paint` was
+    /// last told about them.
+    animated_values_changed: Cell<bool>,
+
+    /// The elements with animations that may change the current display list in place.
+    animated_in_place: RefCell<FxHashSet<AnimationSetKey>>,
 
     /// Whether or not cumulative containing blocks offsets have been set into the
     /// [`FragmentTree`]. This typically happens during [`StackingContextTree`]
@@ -804,7 +812,7 @@ impl Layout for LayoutThread {
     }
 
     fn needs_new_display_list(&self) -> bool {
-        self.need_new_display_list.get()
+        self.need_new_display_list.get() || self.animated_values_changed.get()
     }
 
     fn set_needs_new_display_list(&self) {
@@ -926,6 +934,8 @@ impl LayoutThread {
             device_has_changed: false,
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
+            animated_values_changed: Cell::new(false),
+            animated_in_place: RefCell::default(),
             need_new_stacking_context_tree: Cell::new(false),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
@@ -1006,7 +1016,7 @@ impl LayoutThread {
             necessary_phases,
             ReflowPhases::StackingContextTreeConstruction | ReflowPhases::DisplayListConstruction
         );
-        !self.need_new_display_list.get()
+        !self.needs_new_display_list()
     }
 
     fn maybe_print_reflow_event(&self, reflow_request: &ReflowRequest) {
@@ -1174,6 +1184,9 @@ impl LayoutThread {
         }
         if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
+            self.animated_values_changed.set(false);
+        } else if self.send_animated_values_if_necessary(&reflow_request) {
+            reflow_phases_run.insert(ReflowPhasesRun::UpdatedAnimatedValues);
         }
         if self.handle_update_scroll_node_request(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
@@ -1375,6 +1388,8 @@ impl LayoutThread {
                 },
             ),
             font_context: self.font_context.clone(),
+            animated_changes: Mutex::default(),
+            text_styles_changed: AtomicBool::new(false),
             iframe_sizes: Mutex::default(),
             allow_parallel_layout: rayon_pool.is_some(),
             image_resolver: image_resolver.clone(),
@@ -1446,11 +1461,27 @@ impl LayoutThread {
             }
         };
 
-        if damage.contains(LayoutDamage::RebuildStackingContextTree) {
+        let mut animated_changes = std::mem::take(&mut *layout_context.animated_changes.lock());
+        animated_changes.needs_new_display_list |=
+            layout_context.text_styles_changed.load(Ordering::Relaxed);
+        let animations = &reflow_request.animations;
+        // What moves is not aligned to the pixels of the screen, so what stops moving needs a new
+        // display list, even if its style did not change now.
+        if self.forget_ended_animations(animations) {
             self.need_new_stacking_context_tree.set(true);
-        }
-        if damage.contains(LayoutDamage::Repaint) {
             self.need_new_display_list.set(true);
+        }
+        let updated_animated_values =
+            self.update_animated_values(damage, animated_changes, animations);
+        if updated_animated_values {
+            self.animated_values_changed.set(true);
+        } else {
+            if damage.contains(LayoutDamage::RebuildStackingContextTree) {
+                self.need_new_stacking_context_tree.set(true);
+            }
+            if damage.contains(LayoutDamage::Repaint) {
+                self.need_new_display_list.set(true);
+            }
         }
 
         let mut insert_accessibility_damage_if_necessary = |node: ServoLayoutNode<'dom>| {
@@ -1463,7 +1494,7 @@ impl LayoutThread {
         };
 
         if !damage.contains(LayoutDamage::Relayout) {
-            if damage.contains(LayoutDamage::RecalculateOverflow) {
+            if damage.contains(LayoutDamage::RecalculateOverflow) && !updated_animated_values {
                 assert!(self.need_new_display_list.get());
                 assert!(self.need_new_stacking_context_tree.get());
                 self.fragment_tree
@@ -1550,6 +1581,91 @@ impl LayoutThread {
             std::mem::take(&mut *iframe_sizes),
             stylist_update.changed_web_fonts,
         )
+    }
+
+    /// Forget the elements of which the animations ended or paused. Returns whether there were any.
+    fn forget_ended_animations(&self, animations: &DocumentAnimationSet) -> bool {
+        let mut animated = self.animated_in_place.borrow_mut();
+        if animated.is_empty() {
+            return false;
+        }
+        let count = animated.len();
+        let sets = animations.sets.read();
+        animated.retain(|key| sets.get(key).is_some_and(|set| set.needs_animation_ticks()));
+        animated.len() != count
+    }
+
+    /// If only transforms and opacities of elements with running animations changed, change them in
+    /// the current stacking context tree. Returns whether that was enough, so that no new tree and
+    /// display list are necessary.
+    fn update_animated_values(
+        &self,
+        damage: LayoutDamage,
+        changes: AnimatedChanges,
+        animations: &DocumentAnimationSet,
+    ) -> bool {
+        // No layout happened, so everything that changed is in `changes`.
+        if damage.is_empty() || !LayoutDamage::RecalculateOverflow.contains(damage) {
+            return false;
+        }
+        let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
+        let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
+            return false;
+        };
+        let fragment_tree = self.fragment_tree.borrow();
+        let Some(fragment_tree) = fragment_tree.as_ref() else {
+            return false;
+        };
+
+        // Do this for all fragments, even if one of them needs a new display list, so that the new
+        // one allows changing all of them.
+        let mut updated = !changes.needs_new_display_list;
+        let sets = animations.sets.read();
+        let mut animated = self.animated_in_place.borrow_mut();
+        for (fragment, old_style) in &changes.fragments {
+            let key = fragment
+                .base
+                .tag
+                .filter(|tag| tag.pseudo_element_chain.secondary.is_none())
+                .map(|tag| AnimationSetKey::new(tag.node, tag.pseudo_element_chain.primary))
+                .filter(|key| sets.get(key).is_some_and(|set| set.needs_animation_ticks()));
+            updated &= fragment.update_animated_values(
+                old_style,
+                key.is_some(),
+                &mut stacking_context_tree.paint_info,
+            );
+            animated.extend(key);
+        }
+
+        updated &&
+            !self.need_new_stacking_context_tree.get() &&
+            !self.need_new_display_list.get() &&
+            !self.accessibility_active() &&
+            // The size of what can be scrolled is part of the display list.
+            (!damage.contains(LayoutDamage::RecalculateOverflow) ||
+                (changes.scroll_containers.iter().all(|(fragment, old_overflow)| {
+                    fragment.with_style().scrollable_overflow() == *old_overflow
+                }) && fragment_tree.recalculate_scrollable_overflow()))
+    }
+
+    /// Give `Paint` the changed transforms and opacities if this reflow is for display.
+    fn send_animated_values_if_necessary(&self, reflow_request: &ReflowRequest) -> bool {
+        if !ReflowPhases::necessary(&reflow_request.reflow_goal)
+            .contains(ReflowPhases::DisplayListConstruction) ||
+            !self.animated_values_changed.take()
+        {
+            return false;
+        }
+        let stacking_context_tree = self.stacking_context_tree.borrow();
+        let Some(stacking_context_tree) = stacking_context_tree.as_ref() else {
+            return false;
+        };
+        self.paint_api.update_animated_values(
+            self.webview_id,
+            self.id,
+            &stacking_context_tree.paint_info,
+        );
+        true
     }
 
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
