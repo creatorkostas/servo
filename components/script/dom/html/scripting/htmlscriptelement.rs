@@ -73,7 +73,8 @@ use crate::scripting::script_execution::{
     ClassicScript, RethrowErrors, ScriptOptions, fill_compile_options,
 };
 use crate::scripting::script_module::{
-    ModuleTree, fetch_an_external_module_script, fetch_inline_module_script,
+    ModuleTree, OFF_THREAD_COMPILATION_MINIMUM_LENGTH, fetch_an_external_module_script,
+    fetch_inline_module_script,
 };
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
@@ -422,7 +423,7 @@ impl FetchResponseListener for ClassicContext {
 
         let fetch_options = self.fetch_options.clone();
 
-        if pref!(dom_script_asynch) {
+        if pref!(dom_script_asynch) && source_text.len() >= OFF_THREAD_COMPILATION_MINIMUM_LENGTH {
             let options = fill_compile_options(
                 cx,
                 final_url.as_str(),
