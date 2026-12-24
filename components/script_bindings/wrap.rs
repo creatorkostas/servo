@@ -7,8 +7,8 @@ use std::ptr;
 use js::JSCLASS_IS_GLOBAL;
 use js::context::JSContext;
 use js::gc::{HandleObject, MutableHandleObject};
-use js::glue::SetProxyReservedSlot;
-use js::jsapi::{JS_SetReservedSlot, JSAutoRealm, JSClass, JSObject};
+use js::glue::{GetWindowProxyClass, SetProxyReservedSlot};
+use js::jsapi::{JS_SetReservedSlot, JSAutoRealm, JSCLASS_EMULATES_UNDEFINED, JSClass, JSObject};
 use js::jsval::{PrivateValue, UndefinedValue};
 use js::rust::wrappers2::{
     JS_InitializePropertiesFromCompatibleNativeObject, JS_WrapObject, NewProxyObject,
@@ -18,6 +18,7 @@ use js::rust::{Handle, get_context_realm, get_object_class, get_object_realm};
 use crate::conversions::DOM_OBJECT_SLOT;
 use crate::import::module::JS_GetReservedSlot;
 use crate::js::JS_NewObjectWithGivenProto;
+use crate::lock::ThreadUnsafeOnceLock;
 use crate::proxyhandler::ensure_expando_object;
 use crate::root::{DomRoot, MaybeUnreflectedDom, Root};
 use crate::utils::DOM_PROTO_UNFORGEABLE_HOLDER_SLOT;
@@ -30,10 +31,29 @@ pub(crate) struct WrapConfig {
     pub(crate) is_maybe_cross_origin_object: bool,
     pub(crate) is_proxy: bool,
     pub(crate) proxy_handler: Option<*const c_void>,
+    /// The class of the reflector. For proxies, `None` means SpiderMonkey's default proxy class.
     pub(crate) class: Option<&'static JSClass>,
     // this function has to be more general because we do not have the correct type for globalscope.
     pub(crate) proto_object_fn: ProtoObjectFn,
     pub(crate) has_legacy_unforgeable_members: bool,
+}
+
+/// A proxy class for objects with an [[IsHTMLDDA]] internal slot, such as `document.all`.
+/// <https://tc39.es/ecma262/#sec-IsHTMLDDA-internal-slot>
+pub(crate) fn emulates_undefined_proxy_class() -> &'static JSClass {
+    static CLASS: ThreadUnsafeOnceLock<JSClass> = ThreadUnsafeOnceLock::new();
+    CLASS.get_or_init(|| {
+        // The hooks that every proxy class needs are only reachable from Rust through this class.
+        let proxy_class = unsafe { &*GetWindowProxyClass() };
+        JSClass {
+            name: proxy_class.name,
+            flags: proxy_class.flags | JSCLASS_EMULATES_UNDEFINED,
+            cOps: proxy_class.cOps,
+            spec: proxy_class.spec,
+            ext: proxy_class.ext,
+            oOps: proxy_class.oOps,
+        }
+    })
 }
 
 #[cfg_attr(crown, allow(crown::unrooted_must_root))]
@@ -94,7 +114,7 @@ unsafe fn wrap_object(
                     handler,
                     Handle::undefined(),
                     canonical_proto.get(),
-                    ptr::null(),
+                    config.class.map_or(ptr::null(), ptr::from_ref),
                     false,
                 ));
             };
