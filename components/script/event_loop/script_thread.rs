@@ -1888,7 +1888,7 @@ impl ScriptThread {
                 self.handle_set_document_activity_msg(cx, pipeline_id, activity)
             },
             ScriptThreadMessage::SetThrottled(pipeline_id, throttled) => {
-                self.handle_set_throttled_msg(pipeline_id, throttled)
+                self.handle_set_throttled_msg(cx, pipeline_id, throttled)
             },
             ScriptThreadMessage::PostMessage {
                 target: target_pipeline_id,
@@ -2949,12 +2949,18 @@ impl ScriptThread {
         reports_chan.send(ProcessReports::new(reports));
     }
 
-    fn handle_set_throttled_msg(&self, pipeline_id: PipelineId, throttled: bool) {
-        let window = self.documents.borrow().find_window(pipeline_id);
-        match window {
-            Some(window) => {
-                window.set_throttled(throttled);
+    fn handle_set_throttled_msg(
+        &self,
+        cx: &mut JSContext,
+        pipeline_id: PipelineId,
+        throttled: bool,
+    ) {
+        let document = self.documents.borrow().find_document(pipeline_id);
+        match document {
+            Some(document) => {
+                document.window().set_throttled(throttled);
                 self.update_scheduled_heap_shrink();
+                document.follow_webview_visibility(cx);
                 return;
             },
             None => {
@@ -3975,6 +3981,7 @@ impl ScriptThread {
 
         if incomplete.throttled {
             window.set_throttled(true);
+            document.start_hidden();
         }
 
         document

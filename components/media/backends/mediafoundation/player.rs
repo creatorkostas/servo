@@ -507,7 +507,10 @@ impl Worker {
             .and_then(|count| u32::try_from(&count).ok());
         if let Some(dropped) = dropped {
             let new = dropped.checked_sub(self.last_dropped).unwrap_or(dropped);
-            self.shared.dropped.fetch_add(new, Ordering::Relaxed);
+            // Nobody misses the frames of a hidden video.
+            if self.shared.visible.load(Ordering::Relaxed) {
+                self.shared.dropped.fetch_add(new, Ordering::Relaxed);
+            }
             self.last_dropped = dropped;
         }
         if !self.waiting && unsafe { !engine.IsSeeking().as_bool() } {

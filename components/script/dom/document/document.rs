@@ -1217,7 +1217,8 @@ impl Document {
                 // Step 4.6.2 Set document's page showing flag to true.
                 document.page_showing.set(true);
                 // Step 4.6.3 Update the visibility state of document to "visible".
-                document.update_visibility_state(cx, DocumentVisibilityState::Visible);
+                // Unless it loads in a WebView that is hidden.
+                document.follow_webview_visibility(cx);
                 // Step 4.6.4 Fire a page transition event named pageshow at document's relevant
                 // global object with true.
                 let event = PageTransitionEvent::new(
@@ -5528,6 +5529,21 @@ impl Document {
         *self.declarative_refresh.borrow_mut() = Some(refresh);
     }
 
+    /// Documents of hidden WebViews are throttled and have to know that nobody sees them.
+    pub(crate) fn follow_webview_visibility(&self, cx: &mut JSContext) {
+        let state = if self.window.throttled() {
+            DocumentVisibilityState::Hidden
+        } else {
+            DocumentVisibilityState::Visible
+        };
+        self.update_visibility_state(cx, state);
+    }
+
+    /// For a document that starts in a hidden WebView, before any of its scripts run.
+    pub(crate) fn start_hidden(&self) {
+        self.visibility_state.set(DocumentVisibilityState::Hidden);
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
     fn update_visibility_state(
         &self,
@@ -7226,6 +7242,13 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     // https://html.spec.whatwg.org/multipage/#globaleventhandlers
     global_event_handlers!();
+
+    // https://html.spec.whatwg.org/multipage/#handler-onvisibilitychange
+    event_handler!(
+        visibilitychange,
+        GetOnvisibilitychange,
+        SetOnvisibilitychange
+    );
 
     // https://html.spec.whatwg.org/multipage/#handler-onreadystatechange
     event_handler!(

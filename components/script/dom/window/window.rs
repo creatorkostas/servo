@@ -455,6 +455,9 @@ pub(crate) struct Window {
     #[conditional_malloc_size_of]
     user_scripts: Rc<Vec<UserScript>>,
 
+    /// Whether [`Self::user_scripts`] were given to this window already.
+    user_scripts_taken: Cell<bool>,
+
     /// Window's GL context from application
     #[no_trace]
     player_context: WindowGLContext,
@@ -890,8 +893,13 @@ impl Window {
         &self.paint_api
     }
 
-    pub(crate) fn userscripts(&self) -> &[UserScript] {
-        &self.user_scripts
+    /// The scripts to run in this window, once: documents that a page makes with `DOMParser`, and
+    /// more `<head>` elements, come with the same window.
+    pub(crate) fn take_userscripts(&self) -> Vec<UserScript> {
+        if self.user_scripts_taken.replace(true) {
+            return Vec::new();
+        }
+        self.user_scripts.to_vec()
     }
 
     pub(crate) fn get_player_context(&self) -> WindowGLContext {
@@ -4320,6 +4328,7 @@ impl Window {
             exists_mut_observer: Cell::new(false),
             paint_api,
             user_scripts,
+            user_scripts_taken: Cell::new(false),
             player_context,
             throttled: Cell::new(false),
             layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),

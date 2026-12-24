@@ -11,7 +11,7 @@ use crate::realms::enter_auto_realm;
 
 pub(crate) fn load_script(head: &HTMLHeadElement) {
     let doc = head.owner_document();
-    let userscripts = doc.window().userscripts().to_owned();
+    let userscripts = doc.window().take_userscripts();
     if userscripts.is_empty() {
         return;
     }
