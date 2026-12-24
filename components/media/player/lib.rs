@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 extern crate servo_media_streams as streams;
@@ -10,6 +11,7 @@ extern crate servo_media_traits;
 
 pub mod audio;
 pub mod context;
+pub mod media_source;
 pub mod metadata;
 pub mod video;
 
@@ -20,7 +22,7 @@ use servo_base::generic_channel::{self, GenericSender};
 use servo_media_traits::MediaInstance;
 use streams::registry::MediaStreamId;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum PlaybackState {
     Stopped,
     Buffering,
@@ -88,6 +90,14 @@ pub enum PlayerEvent {
     /// The player has performed a seek to the given time offset in seconds.
     SeekDone(f64),
     StateChanged(PlaybackState),
+    /// The [`media_source::MediaSource`] of the player can take source buffers.
+    MediaSourceOpened,
+    /// An append to or a removal from a source buffer finished. The number is the one the
+    /// operation returned when it started.
+    SourceBufferUpdated {
+        operation: u64,
+        succeeded: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize, MallocSizeOf)]
@@ -96,6 +106,8 @@ pub enum StreamType {
     Stream,
     /// The stream is seekable.
     Seekable,
+    /// The page appends pieces of media itself, through [`Player::media_source`].
+    MediaSource,
 }
 
 pub trait Player: Send + MediaInstance + MallocSizeOf {
@@ -133,4 +145,12 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     fn render_use_gl(&self) -> bool;
     fn set_audio_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
     fn set_video_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
+    /// Where the page appends media, for a player made with [`StreamType::MediaSource`].
+    fn media_source(&self) -> Option<Arc<dyn media_source::MediaSource>> {
+        None
+    }
+    /// How many video frames were due so far, and how many of them were dropped.
+    fn video_frames(&self) -> (u32, u32) {
+        (0, 0)
+    }
 }

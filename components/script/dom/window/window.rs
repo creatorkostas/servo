@@ -94,6 +94,7 @@ use servo_constellation_traits::{
     ScriptToConstellationSender, StructuredSerializedData, WindowSizeType,
 };
 use servo_geometry::DeviceIndependentIntRect;
+use servo_media::{ClientContextId, ServoMedia};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
@@ -3857,6 +3858,11 @@ impl Window {
     /// Set whether to use less resources by running timers at a heavily limited rate.
     pub(crate) fn set_throttled(&self, throttled: bool) {
         self.throttled.set(throttled);
+        let id = self.pipeline_id();
+        ServoMedia::get().set_visible(
+            &ClientContextId::build(id.namespace_id.0, id.index.0.get()),
+            !throttled,
+        );
         if throttled {
             self.as_global_scope().slow_down_timers();
         } else {

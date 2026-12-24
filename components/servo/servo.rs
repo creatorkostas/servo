@@ -169,7 +169,18 @@ mod media_platform {
     }
 }
 
+#[cfg(all(windows, not(feature = "media-gstreamer")))]
+mod media_platform {
+    use servo_media_mediafoundation::MediaFoundationBackend;
+
+    use super::ServoMedia;
+    pub fn init() {
+        ServoMedia::init::<MediaFoundationBackend>();
+    }
+}
+
 #[cfg(all(
+    not(windows),
     not(target_env = "ohos"),
     not(all(feature = "media-gstreamer", not(target_os = "android")))
 ))]

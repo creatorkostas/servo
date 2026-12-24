@@ -8276,6 +8276,7 @@ dependencies = [
  "servo-media",
  "servo-media-dummy",
  "servo-media-gstreamer",
+ "servo-media-mediafoundation",
  "servo-media-ohos",
  "servo-media-thread",
  "servo-net",
@@ -9109,6 +9110,24 @@ dependencies = [
  "servo-malloc-size-of",
  "servo-media-gstreamer-render",
  "servo-media-player",
+]
+
+[[package]]
+name = "servo-media-mediafoundation"
+version = "0.9.0"
+dependencies = [
+ "log",
+ "servo-base",
+ "servo-malloc-size-of",
+ "servo-media",
+ "servo-media-audio",
+ "servo-media-dummy",
+ "servo-media-player",
+ "servo-media-streams",
+ "servo-media-traits",
+ "servo-media-webrtc",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

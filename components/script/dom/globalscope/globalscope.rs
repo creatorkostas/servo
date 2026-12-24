@@ -34,7 +34,7 @@ use js::rust::{
     HandleValue, MutableHandleValue, ParentRuntime, get_object_class, transform_str_to_source_text,
 };
 use js::{JSCLASS_IS_DOMJSCLASS, JSCLASS_IS_GLOBAL};
-use net_traits::blob_url_store::BlobBuf;
+use net_traits::blob_url_store::{BlobBuf, parse_blob_url};
 use net_traits::filemanager_thread::{
     FileManagerResult, FileManagerThreadMsg, ReadFileProgress, RelativePos,
 };
@@ -122,6 +122,7 @@ use crate::dom::globalscope::listeners::{
     MessageListener, MessagePortState,
 };
 use crate::dom::idbfactory::IDBFactory;
+use crate::dom::mediasource::MediaSource;
 use crate::dom::messageport::MessagePort;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
 use crate::dom::performance::performance::Performance;
@@ -184,6 +185,9 @@ pub(crate) struct GlobalScope {
 
     /// The blobs managed by this global, if any.
     blob_state: DomRefCell<HashMapTracedValues<BlobId, BlobInfo, FxBuildHasher>>,
+
+    /// The media sources in the blob URL store: <https://w3c.github.io/FileAPI/#BlobURLStore>
+    media_source_urls: DomRefCell<HashMapTracedValues<Uuid, Dom<MediaSource>, FxBuildHasher>>,
 
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map>
     registration_map: DomRefCell<
@@ -430,6 +434,7 @@ impl GlobalScope {
             broadcast_channel_state: DomRefCell::new(BroadcastChannelState::UnManaged),
             constellation_interest_counts: Default::default(),
             blob_state: Default::default(),
+            media_source_urls: Default::default(),
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
@@ -1529,6 +1534,28 @@ impl GlobalScope {
 
         // Note: the new BlobImpl is a clone, but with it's own BlobId.
         BlobImpl::new_from_bytes(bytes, type_string)
+    }
+
+    /// Returns the ID of a new blob URL for a media source.
+    pub(crate) fn add_media_source_url(&self, source: &MediaSource) -> Uuid {
+        let id = Uuid::new_v4();
+        self.media_source_urls
+            .borrow_mut()
+            .insert(id, Dom::from_ref(source));
+        id
+    }
+
+    /// Returns whether the ID was one of a media source.
+    pub(crate) fn revoke_media_source_url(&self, id: &Uuid) -> bool {
+        self.media_source_urls.borrow_mut().remove(id).is_some()
+    }
+
+    pub(crate) fn media_source_for_url(&self, url: &ServoUrl) -> Option<DomRoot<MediaSource>> {
+        let id = parse_blob_url(url)
+            .ok()
+            .filter(|_| url.scheme() == "blob")?;
+        let sources = self.media_source_urls.borrow();
+        sources.get(&id).map(|source| source.as_rooted())
     }
 
     fn track_blob_info(&self, blob_info: BlobInfo, blob_id: BlobId) {
