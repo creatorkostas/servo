@@ -1068,6 +1068,26 @@ impl ImageCache for ImageCacheImpl {
             return RasterizationResult::InvalidSvgParameters;
         };
 
+        if let Some(svg_id) = svg_id {
+            let mut svg_id_image_id_map = self.svg_id_image_id_map.lock();
+            // `<svg>` elements with the same source share one image, so only drop the old image
+            // once no other element uses it.
+            if let Some(old_mapped_image_id) = svg_id_image_id_map.insert(svg_id, image_id) &&
+                old_mapped_image_id != image_id &&
+                !svg_id_image_id_map
+                    .values()
+                    .any(|id| *id == old_mapped_image_id)
+            {
+                store.vector_images.remove(&old_mapped_image_id);
+                store
+                    .rasterized_vector_images
+                    .remove(&(old_mapped_image_id, requested_size));
+                store
+                    .svg_rasterization_task_store
+                    .remove_all_for_id(old_mapped_image_id);
+            }
+        }
+
         // This early return relies on the fact that the result of image rasterization cannot
         // ever be `None`. If that were the case we would need to check whether the entry
         // in the `HashMap` was `Occupied` or not.
@@ -1077,20 +1097,6 @@ impl ImageCache for ImageCacheImpl {
             .or_default();
         if let Some(result) = entry.result.as_ref() {
             return RasterizationResult::Image(result.clone());
-        }
-
-        if let Some(svg_id) = svg_id &&
-            let Some(old_mapped_image_id) =
-                self.svg_id_image_id_map.lock().insert(svg_id, image_id) &&
-            old_mapped_image_id != image_id
-        {
-            store.vector_images.remove(&old_mapped_image_id);
-            store
-                .rasterized_vector_images
-                .remove(&(old_mapped_image_id, requested_size));
-            store
-                .svg_rasterization_task_store
-                .remove_all_for_id(old_mapped_image_id);
         }
 
         let natural_size = vector_image.svg_tree.size().to_int_size();
@@ -1236,7 +1242,13 @@ impl ImageCache for ImageCacheImpl {
 
     fn evict_rasterized_image(&self, svg_id: &Uuid) {
         let mut store = self.store.lock();
-        if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
+        let mut svg_id_image_id_map = self.svg_id_image_id_map.lock();
+        if let Some(mapped_image_id) = svg_id_image_id_map.remove(svg_id) &&
+            // Other `<svg>` elements with the same source may still use this image.
+            !svg_id_image_id_map
+                .values()
+                .any(|id| *id == mapped_image_id)
+        {
             store.pending_loads.remove(&mapped_image_id);
             store.vector_images.remove(&mapped_image_id);
             let images_to_remove = store
