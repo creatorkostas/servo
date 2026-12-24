@@ -205,6 +205,9 @@ pub struct LayoutThread {
     /// The fragment tree.
     fragment_tree: RefCell<Option<Rc<FragmentTree>>>,
 
+    /// Kept because it starts each display list with the room the last one needed.
+    webrender_display_list_builder: RefCell<webrender_api::DisplayListBuilder>,
+
     /// The fragment tree the current stacking context tree was built from, once layout has
     /// replaced it. Kept so that its fragments can be freed on another thread.
     replaced_fragment_tree: RefCell<Option<Rc<FragmentTree>>>,
@@ -933,6 +936,9 @@ impl LayoutThread {
             need_new_stacking_context_tree: Cell::new(false),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
+            webrender_display_list_builder: RefCell::new(webrender_api::DisplayListBuilder::new(
+                config.id.into(),
+            )),
             replaced_fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
             paint_api: config.paint_api,
@@ -1680,6 +1686,7 @@ impl LayoutThread {
         };
 
         let built_display_list = DisplayListBuilder::build(
+            &mut self.webrender_display_list_builder.borrow_mut(),
             stacking_context_tree,
             fragment_tree,
             image_resolver.clone(),
