@@ -42,6 +42,27 @@ pub use crate::platform::*;
 
 type EnclosingSizeFn = unsafe extern "C" fn(*const c_void) -> usize;
 
+/// Give free memory that the heaps of this process hold back to the system. On Windows this
+/// takes about 10 milliseconds.
+pub fn release_unused() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+
+        // `HEAP_OPTIMIZE_RESOURCES_INFORMATION`: its version, and no flags.
+        let information: [u32; 2] = [1, 0];
+        // No heap means all heaps of the process.
+        unsafe {
+            HeapSetInformation(
+                std::ptr::null_mut(),
+                HeapOptimizeResources,
+                information.as_ptr().cast(),
+                std::mem::size_of_val(&information),
+            );
+        }
+    }
+}
+
 /// # Safety
 /// No restrictions. The passed pointer is never dereferenced.
 /// This function is only marked unsafe because the MallocSizeOfOps APIs

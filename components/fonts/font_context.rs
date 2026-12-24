@@ -1532,7 +1532,8 @@ impl RemoteWebFontDownloader {
         );
 
         let font_data = match fontsan::process(&font_data) {
-            Ok(bytes) => FontData::from_vec(bytes),
+            // The sanitizer's buffer grew by doubling. The font is kept, so copy it to one that fits.
+            Ok(bytes) => FontData::from_bytes(&bytes),
             Err(error) => {
                 debug!(
                     "Sanitiser rejected web font url={:?} with {error:?}",

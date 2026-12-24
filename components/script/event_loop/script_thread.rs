@@ -55,10 +55,12 @@ use hyper_serde::Serde;
 use jiff::ZonedDateTime;
 use js::context::{JSContext, NoGC};
 use js::glue::GetWindowProxyClass;
-use js::jsapi::{GCReason, JSContext as UnsafeJSContext};
+use js::jsapi::{GCOptions, GCReason, JSContext as UnsafeJSContext};
 use js::jsval::UndefinedValue;
 use js::rust::ParentRuntime;
-use js::rust::wrappers2::{JS_AddInterruptCallback, JS_GC, SetWindowProxyClass};
+use js::rust::wrappers2::{
+    JS_AddInterruptCallback, JS_GC, NonIncrementalGC, PrepareForFullGC, SetWindowProxyClass,
+};
 use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory};
 use media::WindowGLContext;
 use metrics::MAX_TASK_NS;
@@ -176,6 +178,9 @@ use crate::runtime::script_runtime::{
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
 use crate::tasks::task_queue::TaskQueue;
+
+/// How long all pages of a [`ScriptThread`] are hidden before it shrinks its JavaScript heap.
+const HIDDEN_HEAP_SHRINK_DELAY: Duration = Duration::from_secs(5);
 
 thread_local!(static SCRIPT_THREAD_ROOT: Cell<Option<*const ScriptThread>> = const { Cell::new(None) });
 
@@ -421,6 +426,14 @@ pub struct ScriptThread {
     /// animation tick, or if there are no animations running and the [`ScriptThread`] has noticed a
     /// change that requires a rendering update.
     needs_rendering_update: Arc<AtomicBool>,
+
+    /// The timer that shrinks the JavaScript heap once every page of this thread has been
+    /// hidden for [`HIDDEN_HEAP_SHRINK_DELAY`].
+    #[no_trace]
+    scheduled_heap_shrink: Cell<Option<TimerId>>,
+
+    /// Set by that timer. The event loop then does the garbage collection.
+    needs_heap_shrink: Arc<AtomicBool>,
 
     #[cfg(feature = "devtools")]
     debugger_global: Option<Dom<DebuggerGlobalScope>>,
@@ -1015,6 +1028,8 @@ impl ScriptThread {
                     layout_factory,
                     scheduled_update_the_rendering: Default::default(),
                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
+                    scheduled_heap_shrink: Default::default(),
+                    needs_heap_shrink: Arc::new(AtomicBool::new(false)),
                     #[cfg(feature = "devtools")]
                     debugger_global: debugger_global
                         .map(|debugger_global| debugger_global.as_traced()),
@@ -1100,6 +1115,46 @@ impl ScriptThread {
         });
 
         *self.scheduled_update_the_rendering.borrow_mut() = Some(timer_id);
+    }
+
+    fn all_pages_hidden(&self) -> bool {
+        self.documents
+            .borrow()
+            .iter()
+            .all(|(_, document)| document.window().throttled())
+    }
+
+    /// Shrink the JavaScript heap soon if all pages of this thread are hidden, and leave it alone
+    /// if one of them is shown again before that.
+    fn update_scheduled_heap_shrink(&self) {
+        if self.all_pages_hidden() {
+            self.schedule_heap_shrink();
+        } else if let Some(timer_id) = self.scheduled_heap_shrink.take() {
+            self.cancel_timer(timer_id);
+        }
+    }
+
+    fn schedule_heap_shrink(&self) {
+        if self.scheduled_heap_shrink.get().is_some() {
+            return;
+        }
+        let needs_heap_shrink = self.needs_heap_shrink.clone();
+        let timer_id = self.schedule_timer(TimerEventRequest {
+            callback: Box::new(move || needs_heap_shrink.store(true, Ordering::Relaxed)),
+            duration: HIDDEN_HEAP_SHRINK_DELAY,
+        });
+        self.scheduled_heap_shrink.set(Some(timer_id));
+    }
+
+    /// Collect all garbage and give the free memory back to the system.
+    #[expect(unsafe_code)]
+    fn shrink_heap(&self, cx: &mut JSContext) {
+        self.scheduled_heap_shrink.set(None);
+        unsafe {
+            PrepareForFullGC(cx);
+            NonIncrementalGC(cx, GCOptions::Shrink, GCReason::API);
+        }
+        servo_allocator::release_unused();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-rendering>
@@ -1466,6 +1521,10 @@ impl ScriptThread {
 
         self.maybe_fulfill_font_ready_promises(cx);
         self.maybe_resolve_pending_screenshot_readiness_requests(cx);
+
+        if self.needs_heap_shrink.swap(false, Ordering::Relaxed) {
+            self.shrink_heap(cx);
+        }
 
         // This must happen last to detect if any change above makes a rendering update necessary.
         self.maybe_schedule_rendering_opportunity_after_ipc_message(
@@ -2887,6 +2946,7 @@ impl ScriptThread {
         match window {
             Some(window) => {
                 window.set_throttled(throttled);
+                self.update_scheduled_heap_shrink();
                 return;
             },
             None => {
