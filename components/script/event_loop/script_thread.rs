@@ -3403,8 +3403,7 @@ impl ScriptThread {
             return;
         };
 
-        // TODO: This should only dirty nodes that are waiting for a web font to finish loading!
-        document.dirty_all_nodes(no_gc);
+        document.dirty_nodes_affected_by_loaded_web_fonts(no_gc);
 
         document
             .window()

@@ -84,6 +84,7 @@ use style::attr::AttrValue;
 use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
+use style::properties::ComputedValues;
 use style::selector_parser::Snapshot;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
@@ -1758,6 +1759,49 @@ impl Document {
             .traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes)
         {
             node.dirty(no_gc, NodeDamage::Other)
+        }
+    }
+
+    /// Dirty the elements whose text may select another font, or whose lengths may resolve
+    /// differently, now that more web fonts are loaded.
+    pub(crate) fn dirty_nodes_affected_by_loaded_web_fonts(&self, no_gc: &NoGC) {
+        let changes = self.window.font_context().take_web_font_changes();
+        if changes.is_empty() {
+            return;
+        }
+        let Some(root) = self.get_document_element_unrooted(no_gc) else {
+            return;
+        };
+
+        // Most elements share the font style of their parent.
+        let mut known_fonts = FxHashMap::default();
+        let mut affected = |style: &ComputedValues| {
+            let font = style.get_font();
+            *known_fonts
+                .entry(font as *const _)
+                .or_insert_with(|| changes.affect(font))
+        };
+
+        // Units such as `rlh` and `rex` use the font of the root from everywhere.
+        {
+            let layout = self.window.layout();
+            let device = layout.device();
+            if (device.used_root_line_height() || device.used_root_font_metrics()) &&
+                root.style_without_reflow()
+                    .is_some_and(|style| affected(&style))
+            {
+                self.dirty_all_nodes(no_gc);
+                return;
+            }
+        }
+
+        for node in root
+            .upcast::<Node>()
+            .traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes)
+        {
+            if let Some(element) = node.downcast::<Element>() {
+                element.dirty_if_font_changed(no_gc, &mut affected);
+            }
         }
     }
 
