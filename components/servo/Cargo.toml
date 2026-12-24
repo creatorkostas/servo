@@ -221,6 +221,7 @@ webxr = { workspace = true, optional = true, features = ["glwindow", "headless"]
 gaol = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+servo-media-mediafoundation = { workspace = true }
 webxr = { workspace = true, optional = true, features = ["glwindow", "headless", "openxr-api"] }
 
 # Used for the geoclue support on Linux
