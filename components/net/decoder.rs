@@ -37,7 +37,7 @@ use tokio_util::io::StreamReader;
 
 use crate::connector::BoxedBody;
 
-pub const DECODER_BUFFER_SIZE: usize = 8192;
+pub const DECODER_BUFFER_SIZE: usize = 32768;
 
 /// Marker wrapper for errors that originate from the network body stream
 #[derive(Debug)]
