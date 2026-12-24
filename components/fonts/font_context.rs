@@ -61,7 +61,7 @@ use crate::font_feature_values::{
     AlternateKindRequiringResolution, FontFeatureValue, FontFeatureValueMap,
     ResolvedFontVariantAlternates,
 };
-use crate::font_store::{CrossThreadFontStore, FontStore};
+use crate::font_store::{CrossThreadFontStore, FontStore, FontTemplates};
 use crate::system_font_service_proxy::SystemFontServiceProxy;
 use crate::{FontData, LowercaseFontFamilyName, SkrifaFont};
 
@@ -143,6 +143,10 @@ pub struct FontContext {
     resolved_font_groups: RwLock<HashMap<FontGroupCacheKey, FontGroupRef>>,
 
     web_fonts: CrossThreadFontStore,
+
+    /// The families that got new web font templates since the last call to
+    /// [`Self::take_web_font_changes`], with the templates they had before.
+    changed_web_font_families: Mutex<HashMap<LowercaseFontFamilyName, Option<FontTemplates>>>,
 
     /// A collection of WebRender [`FontKey`]s generated for the web fonts that this
     /// [`FontContext`] controls.
@@ -250,6 +254,7 @@ impl FontContext {
             fonts: Default::default(),
             resolved_font_groups: Default::default(),
             web_fonts: Default::default(),
+            changed_web_font_families: Default::default(),
             webrender_font_keys: RwLock::default(),
             webrender_font_instance_keys: RwLock::default(),
             have_removed_web_fonts: AtomicBool::new(false),
@@ -709,6 +714,41 @@ impl FontContext {
     }
 }
 
+/// The families that got new web fonts, with their templates from before and after.
+pub struct WebFontChanges(
+    HashMap<LowercaseFontFamilyName, (Option<FontTemplates>, Option<FontTemplates>)>,
+);
+
+impl WebFontChanges {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether text with the given style may select other fonts than before.
+    pub fn affect(&self, style: &FontStyleStruct) -> bool {
+        let descriptor = FontDescriptor::from(style);
+        let find = |templates: &Option<FontTemplates>| {
+            templates
+                .as_ref()
+                .map(|templates| templates.find_for_descriptor(Some(&descriptor)))
+                .unwrap_or_default()
+        };
+        style.font_family.families.iter().any(|family| {
+            let SingleFontFamily::FamilyName(family_name) = family else {
+                return false;
+            };
+            let Some((old, new)) = self.0.get(&family_name.name.clone().into()) else {
+                return false;
+            };
+            let (old, new) = (find(old), find(new));
+            old.len() != new.len() ||
+                old.iter()
+                    .zip(new.iter())
+                    .any(|(old, new)| !Arc::ptr_eq(&**old, &**new))
+        })
+    }
+}
+
 /// Tracks the progress of loading a single `@font-face` rule by trying all specified
 /// sources in order.
 #[derive(MallocSizeOf)]
@@ -764,11 +804,7 @@ impl WebFontDownloadState {
                 }
 
                 self.font_context
-                    .web_fonts
-                    .write()
-                    .add_new_template(family_name, new_template);
-                self.font_context
-                    .invalidate_font_groups_after_web_font_load();
+                    .add_template_to_font_context(family_name, new_template);
 
                 // Note: We intentionally do not call decrement_count_of_loading_fonts_by_one here.
                 // That is handled in the callback, which avoids document.fonts.ready being resolved
@@ -1059,10 +1095,30 @@ impl FontContext {
         family_name: LowercaseFontFamilyName,
         new_template: FontTemplate,
     ) {
-        self.web_fonts
-            .write()
-            .add_new_template(family_name, new_template);
+        {
+            let mut web_fonts = self.web_fonts.write();
+            self.changed_web_font_families
+                .lock()
+                .entry(family_name.clone())
+                .or_insert_with(|| web_fonts.families.get(&family_name).cloned());
+            web_fonts.add_new_template(family_name, new_template);
+        }
         self.invalidate_font_groups_after_web_font_load();
+    }
+
+    /// Returns what the web fonts that were added since the last call changed.
+    pub fn take_web_font_changes(&self) -> WebFontChanges {
+        let web_fonts = self.web_fonts.read();
+        let changed_families = std::mem::take(&mut *self.changed_web_font_families.lock());
+        WebFontChanges(
+            changed_families
+                .into_iter()
+                .map(|(family_name, old_templates)| {
+                    let new_templates = web_fonts.families.get(&family_name).cloned();
+                    (family_name, (old_templates, new_templates))
+                })
+                .collect(),
+        )
     }
 
     pub fn construct_web_font_from_data(

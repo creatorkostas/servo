@@ -202,6 +202,7 @@ impl InspectorHighlight {
 impl DisplayListBuilder<'_> {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn build(
+        webrender_display_list_builder: &mut wr::DisplayListBuilder,
         stacking_context_tree: &mut StackingContextTree,
         fragment_tree: &FragmentTree,
         image_resolver: Arc<ImageResolver>,
@@ -215,9 +216,6 @@ impl DisplayListBuilder<'_> {
     ) -> BuiltDisplayList {
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
-        let pipeline_id = paint_info.pipeline_id;
-        let mut webrender_display_list_builder =
-            webrender_api::DisplayListBuilder::new(pipeline_id);
         webrender_display_list_builder.begin();
 
         // `dump_serialized_display_list` doesn't actually print anything. It sets up
@@ -244,7 +242,7 @@ impl DisplayListBuilder<'_> {
         let mut builder = DisplayListBuilder {
             fragment_tree,
             current_reference_frame_scroll_node_id: paint_info.root_reference_frame_id,
-            webrender_display_list_builder: &mut webrender_display_list_builder,
+            webrender_display_list_builder,
             paint_info,
             inspector_highlight: highlighted_dom_node.map(InspectorHighlight::for_node),
             paint_body_background: true,
@@ -286,7 +284,7 @@ impl DisplayListBuilder<'_> {
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
         builder.paint_dom_inspector_highlight();
 
-        webrender_display_list_builder.end().1
+        builder.wr().end().1
     }
 
     fn wr(&mut self) -> &mut wr::DisplayListBuilder {

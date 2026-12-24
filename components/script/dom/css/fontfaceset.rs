@@ -138,7 +138,9 @@ impl FontFaceSet {
                     .font_context()
                     .add_template_to_font_context(family_name, template);
                 match global.downcast::<Window>() {
-                    Some(window) => window.Document().dirty_all_nodes(cx.no_gc()),
+                    Some(window) => window
+                        .Document()
+                        .dirty_nodes_affected_by_loaded_web_fonts(cx.no_gc()),
                     None => self.maybe_switch_worker_set_to_loaded(cx),
                 }
             },

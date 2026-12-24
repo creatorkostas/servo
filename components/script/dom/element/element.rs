@@ -51,6 +51,7 @@ use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::computed_values::visibility::T as Visibility;
+use style::computed_value_flags::ComputedValueFlags;
 use style::context::QuirksMode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::longhands::{
@@ -1118,6 +1119,54 @@ impl Element {
             .borrow()
             .as_ref()
             .map(|data| data.element_data.borrow().styles.primary().clone())
+    }
+
+    /// Lay this element out again if the given check holds for a font its boxes or lengths
+    /// depend on, or may hold for one that is not known here. The style itself is only computed
+    /// again when it has lengths that come from the measures of a font.
+    pub(crate) fn dirty_if_font_changed(
+        &self,
+        no_gc: &NoGC,
+        has_changed: &mut impl FnMut(&ComputedValues) -> bool,
+    ) {
+        const DEPENDS_ON_FONT_METRICS: ComputedValueFlags =
+            ComputedValueFlags::DEPENDS_ON_SELF_FONT_METRICS
+                .union(ComputedValueFlags::DEPENDS_ON_INHERITED_FONT_METRICS);
+
+        let style_depends_on_font = {
+            let style_data = self.style_data.borrow();
+            // Elements without style are styled for the first time later.
+            let Some(style_data) = style_data.as_ref() else {
+                return;
+            };
+            let element_data = style_data.element_data.borrow();
+            let Some(style) = element_data.styles.primary.as_ref() else {
+                return;
+            };
+            let pseudos = element_data.styles.pseudos.as_optional_array();
+            let mut styles = std::iter::once(style)
+                .chain(pseudos.into_iter().flat_map(|pseudos| pseudos.iter().flatten()));
+            let affected = styles.clone().any(|style| {
+                has_changed(style) ||
+                    // These lengths use the font of the parent.
+                    style
+                        .flags
+                        .contains(ComputedValueFlags::DEPENDS_ON_INHERITED_FONT_METRICS)
+            });
+            // The style of a `::marker` is not stored, and may name any font.
+            if !affected && !style.get_box().display.is_list_item() {
+                return;
+            }
+            styles.any(|style| style.flags.intersects(DEPENDS_ON_FONT_METRICS))
+        };
+
+        let document = self.node.owner_document_unrooted(no_gc);
+        document.note_dirty_element(no_gc, self);
+        let mut restyle = document.ensure_pending_restyle(self);
+        restyle.damage.insert(RestyleDamage::reconstruct());
+        if style_depends_on_font {
+            restyle.hint.insert(RestyleHint::RESTYLE_SELF);
+        }
     }
 
     pub(crate) fn is_styled(&self) -> bool {
