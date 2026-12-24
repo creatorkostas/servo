@@ -7,9 +7,10 @@
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::ffi::CStr;
+use std::ffi::{CStr, c_void};
 use std::fmt::Debug;
-use std::ptr::NonNull;
+use std::mem::{self, MaybeUninit};
+use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -20,21 +21,30 @@ use hyper_serde::Serde;
 use js::context::JSContext;
 use js::conversions::{ToJSValConvertible, jsstr_to_string};
 use js::gc::{HandleObject, MutableHandleValue};
+use js::jsapi::js::frontend::InitialStencilAndDelazifications;
+use js::jsapi::mozilla::Utf8Unit;
 use js::jsapi::{
-    CallArgs, ColumnNumberOneOrigin, GetFunctionNativeReserved, GetModuleLoadHook,
+    CallArgs, ColumnNumberOneOrigin, CompileModuleScriptToStencil2,
+    FrontendContext as RawFrontendContext, GetFunctionNativeReserved, GetModuleLoadHook,
     Handle as RawHandle, HandleValue as RawHandleValue, Heap, JS_GetFunctionObject,
     JSContext as RawJSContext, JSObject, JSPROP_ENUMERATE, JSRuntime, JSScript, ModuleType,
-    SetFunctionNativeReserved, SetModuleLoadHook, SetModuleMetadataHook, SetModulePrivate,
-    SetScriptPrivateReferenceHooks, Value,
+    PrepareForInstantiate, ReadOnlyCompileOptions, SetFunctionNativeReserved, SetModuleLoadHook,
+    SetModuleMetadataHook, SetModulePrivate, SetScriptPrivateReferenceHooks, SourceText, Value,
+    already_AddRefed,
 };
 use js::jsval::{JSVal, ObjectValue, PrivateValue, UndefinedValue};
+use js::offthread::{CompilationResult, FrontendContext, InstantiationStorage};
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::{
-    CompileJsonModule1, CompileModule1, CreateDefaultExportSyntheticModule,
-    DefineFunctionWithReserved, GetModuleRequestSpecifier, JS_ClearPendingException,
-    JS_DefineProperty4, JS_GetModulePrivate, JS_GetPendingException, JS_NewStringCopyN,
+    CompileJsonModule1, CompileModule1, ConvertFrontendErrorsToRuntimeErrors,
+    CreateDefaultExportSyntheticModule, DefineFunctionWithReserved, GetModuleRequestSpecifier,
+    InstantiateModuleStencil, JS_ClearPendingException, JS_DefineProperty4, JS_GetModulePrivate,
+    JS_GetPendingException, JS_NewStringCopyN,
 };
-use js::rust::{Handle, HandleValue, ToString, transform_str_to_source_text};
+use js::rust::{
+    Handle, HandleValue, OwningCompileOptionsWrapper, Stencil, ToString,
+    transform_str_to_source_text,
+};
 use mime::Mime;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::mime_classifier::MimeClassifier;
@@ -46,6 +56,7 @@ use net_traits::request::{
 use net_traits::{FetchMetadata, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::DomObject;
+use servo_base::threadpool::ThreadPool;
 use servo_config::pref;
 use servo_url::ServoUrl;
 
@@ -228,17 +239,74 @@ impl ModuleTree {
         unsafe {
             // Step 7. Let result be ParseModule(source, settings's realm, script).
             rooted!(&in(cx) let module_script = CompileModule1(cx, compile_options.ptr, &mut source));
+            module.initialize(cx, module_script.handle(), url, options);
+        }
 
+        // Step 10. Return script.
+        module
+    }
+
+    /// The steps of [`Self::create_a_javascript_module_script`] for a script that
+    /// [`compile_module_to_stencil`] has compiled.
+    #[expect(unsafe_code)]
+    fn create_a_javascript_module_script_from_stencil(
+        cx: &mut CurrentRealm,
+        compilation_result: CompilationResult,
+        url: &ServoUrl,
+        options: ScriptFetchOptions,
+    ) -> Rc<ModuleTree> {
+        let module = Rc::new(ModuleTree::default());
+        let CompilationResult {
+            stencil,
+            mut storage,
+            fc,
+            compile_options,
+        } = compilation_result;
+
+        rooted!(&in(cx) let mut module_script = ptr::null_mut::<JSObject>());
+        match stencil {
+            Some(stencil) => {
+                let instantiate_options = (&compile_options).into();
+                module_script.set(unsafe {
+                    InstantiateModuleStencil(
+                        cx,
+                        &instantiate_options,
+                        *stencil,
+                        storage.as_mut_ptr(),
+                    )
+                });
+            },
+            None => {
+                unsafe {
+                    ConvertFrontendErrorsToRuntimeErrors(cx, *fc, compile_options.read_only())
+                };
+            },
+        }
+        module.initialize(cx, module_script.handle(), url, options);
+        module
+    }
+
+    /// Steps 3-5 and 8-9 of <https://html.spec.whatwg.org/multipage/#creating-a-javascript-module-script>.
+    /// `module_script` is null if compiling failed, with the error pending on `cx`.
+    #[expect(unsafe_code)]
+    fn initialize(
+        &self,
+        cx: &mut CurrentRealm,
+        module_script: HandleObject,
+        url: &ServoUrl,
+        options: ScriptFetchOptions,
+    ) {
+        unsafe {
             // Step 8. If result is a list of errors, then:
             if module_script.is_null() {
                 warn!("fail to compile module script of {}", url);
 
                 // Step 8.1. Set script's parse error to result[0].
                 let exception = RethrowError::from_pending_exception(cx);
-                module.set_parse_error(exception.handle());
+                self.set_parse_error(exception.handle());
 
                 // Step 8.2. Return script.
-                return module;
+                return;
             }
 
             // Step 3. Set script's settings object to settings.
@@ -254,11 +322,8 @@ impl ModuleTree {
             );
 
             // Step 9. Set script's record to result.
-            module.set_record(module_script.handle());
+            self.set_record(module_script);
         }
-
-        // Step 10. Return script.
-        module
     }
 
     #[expect(unsafe_code)]
@@ -394,6 +459,94 @@ impl Callback for ModuleHandler {
     fn callback(&self, cx: &mut CurrentRealm, _v: HandleValue) {
         let task = self.task.borrow_mut().take().unwrap();
         task.run_box(cx);
+    }
+}
+
+/// A shorter script compiles in a few milliseconds. On another thread it would be ready only after
+/// the event loop has handled what is queued before it, which can include a long layout.
+pub(crate) const OFF_THREAD_COMPILATION_MINIMUM_LENGTH: usize = 64 * 1024;
+
+/// Compile a module on the current thread, which need not be a script thread.
+/// `js::offthread` has this for classic scripts only.
+#[expect(unsafe_code)]
+fn compile_module_to_stencil(
+    fc: FrontendContext,
+    compile_options: OwningCompileOptionsWrapper,
+    source: &str,
+) -> CompilationResult {
+    /// The C++ function returns a class with a destructor, which its caller has to provide the
+    /// memory for in a hidden first argument. The generated binding does not know that.
+    type CompileModule = unsafe extern "C" fn(
+        *mut already_AddRefed<InitialStencilAndDelazifications>,
+        *mut RawFrontendContext,
+        *const ReadOnlyCompileOptions,
+        *mut SourceText<Utf8Unit>,
+    ) -> *mut c_void;
+
+    // The default size of Rust's threads, less what the thread pool itself uses.
+    const STACK_SIZE: usize = 2048 * 1024 - 64 * 1024;
+    fc.set_stack_quota(STACK_SIZE);
+
+    let mut source = transform_str_to_source_text(source);
+    let mut stencil = MaybeUninit::uninit();
+    let mut storage = InstantiationStorage::default();
+    let stencil = unsafe {
+        let compile =
+            mem::transmute::<*const (), CompileModule>(CompileModuleScriptToStencil2 as *const ());
+        compile(
+            stencil.as_mut_ptr(),
+            *fc,
+            compile_options.read_only(),
+            &mut source,
+        );
+        Stencil::from_raw(stencil.assume_init())
+    };
+    let is_ready = !stencil.is_null() &&
+        unsafe { PrepareForInstantiate(*fc, *stencil, storage.as_mut_ptr()) };
+
+    CompilationResult {
+        stencil: is_ready.then_some(stencil),
+        storage,
+        fc,
+        compile_options,
+    }
+}
+
+/// Steps 9-10 of <https://html.spec.whatwg.org/multipage/#fetch-a-single-module-script>
+fn finish_fetching_a_module_script(
+    cx: &mut CurrentRealm,
+    global: &GlobalScope,
+    module_request: ModuleRequest,
+    module_script: Option<Rc<ModuleTree>>,
+) {
+    let callbacks = global.with_module_map(|module_map| {
+        match module_map.safe_borrow_mut(cx).entry(module_request) {
+            Entry::Occupied(mut entry) => {
+                // Step 9. If moduleScript is null, then remove moduleMap[(url, moduleType)];
+                // otherwise set moduleMap[(url, moduleType)] to moduleScript.
+                let old_value = match module_script.as_ref() {
+                    None => entry.remove(),
+                    Some(module_script) => {
+                        entry.insert(ModuleStatus::Loaded(module_script.clone()))
+                    },
+                };
+
+                match old_value {
+                    ModuleStatus::Loaded(_) => None,
+                    ModuleStatus::Fetching(callbacks) => Some(callbacks),
+                }
+            },
+            Entry::Vacant(_) => None,
+        }
+    });
+
+    if let Some(callbacks) = callbacks {
+        // Step 10. For each callback of callbacks: run callback given moduleScript.
+        for callback in callbacks {
+            (callback)(cx, module_script.clone());
+        }
+    } else {
+        error!("Processing response for a non pending module request");
     }
 }
 
@@ -535,6 +688,51 @@ impl FetchResponseListener for ModuleContext {
                     substitute_with_local_script(script_souce, &mut source_text, &final_url);
                 }
 
+                // Compile big scripts of pages on another thread, so that the page can go on
+                // parsing, painting and answering input meanwhile.
+                if pref!(dom_script_asynch) &&
+                    global.is::<Window>() &&
+                    source_text.len() >= OFF_THREAD_COMPILATION_MINIMUM_LENGTH &&
+                    global.unminified_js_dir().is_none()
+                {
+                    let fc = FrontendContext::new(None);
+                    let compile_options = fill_compile_options(
+                        cx,
+                        final_url.as_str(),
+                        ScriptOptions::empty(),
+                        self.introduction_type,
+                        1,
+                    );
+                    let compile_options =
+                        OwningCompileOptionsWrapper::new_for_fc(&fc, compile_options.ptr);
+                    let source_text = source_text.into_owned();
+                    let task_source = global.task_manager().networking_task_source().to_sendable();
+                    let module_request = self.module_request;
+                    let options = self.options;
+
+                    ThreadPool::global().spawn(move || {
+                        let result = compile_module_to_stencil(fc, compile_options, &source_text);
+                        task_source.queue(task!(instantiate_module_stencil: move |cx| {
+                            let Some(global) = GlobalScope::current() else {
+                                return;
+                            };
+                            let mut realm = enter_auto_realm(cx, &*global);
+                            let cx = &mut realm.current_realm();
+                            let module_script =
+                                ModuleTree::create_a_javascript_module_script_from_stencil(
+                                    cx, result, &final_url, options,
+                                );
+                            finish_fetching_a_module_script(
+                                cx,
+                                &global,
+                                module_request,
+                                Some(module_script),
+                            );
+                        }));
+                    });
+                    return;
+                }
+
                 module_script = Some(ModuleTree::create_a_javascript_module_script(
                     cx,
                     source_text,
@@ -570,38 +768,7 @@ impl FetchResponseListener for ModuleContext {
             _ => {},
         }
 
-        let callbacks = global.with_module_map(|module_map| {
-            match module_map
-                .safe_borrow_mut(cx)
-                .entry(self.module_request.clone())
-            {
-                Entry::Occupied(mut entry) => {
-                    // Step 9. If moduleScript is null, then remove moduleMap[(url, moduleType)];
-                    // otherwise set moduleMap[(url, moduleType)] to moduleScript.
-                    let old_value = match module_script.as_ref() {
-                        None => entry.remove(),
-                        Some(module_script) => {
-                            entry.insert(ModuleStatus::Loaded(module_script.clone()))
-                        },
-                    };
-
-                    match old_value {
-                        ModuleStatus::Loaded(_) => None,
-                        ModuleStatus::Fetching(callbacks) => Some(callbacks),
-                    }
-                },
-                Entry::Vacant(_) => None,
-            }
-        });
-
-        if let Some(callbacks) = callbacks {
-            // Step 10. For each callback of callbacks: run callback given moduleScript.
-            for callback in callbacks {
-                (callback)(cx, module_script.clone());
-            }
-        } else {
-            error!("Processing response for a non pending module request");
-        }
+        finish_fetching_a_module_script(cx, global, self.module_request, module_script);
     }
 
     fn process_csp_violations(
