@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
+use app_units::Au;
 use embedder_traits::UntrustedNodeAddress;
 use euclid::Size2D;
 use fonts::FontContext;
@@ -20,10 +22,12 @@ use net_traits::request::InternalRequest;
 use parking_lot::{Mutex, RwLock};
 use pixels::RasterImage;
 use script::layout_dom::ServoLayoutNode;
+use servo_arc::Arc as ServoArc;
 use servo_base::id::PainterId;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::context::SharedStyleContext;
 use style::dom::OpaqueNode;
+use style::properties::ComputedValues;
 use style::values::computed::color::Color;
 use style::values::computed::image::{Gradient, Image};
 use style_traits::DevicePixel;
@@ -31,7 +35,24 @@ use uuid::Uuid;
 use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
 
+use crate::fragment_tree::BoxFragment;
+use crate::geom::PhysicalRect;
+
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
+
+/// What restyling changed in boxes that are otherwise preserved. When that is only transforms and
+/// opacities, the current display list can be updated instead of building a new one.
+#[derive(Default)]
+pub(crate) struct AnimatedChanges {
+    /// Whether anything changed that needs a new display list.
+    pub needs_new_display_list: bool,
+
+    /// The fragments of which only transforms and opacity changed, with their old styles.
+    pub fragments: Vec<(Arc<BoxFragment>, ServoArc<ComputedValues>)>,
+
+    /// The fragments that scroll and contain changes, with their old scrollable overflow.
+    pub scroll_containers: Vec<(Arc<BoxFragment>, PhysicalRect<Au>)>,
+}
 
 pub(crate) struct LayoutContext<'a> {
     /// Bits shared by the layout and style system.
@@ -39,6 +60,12 @@ pub(crate) struct LayoutContext<'a> {
 
     /// A FontContext to be used during layout.
     pub font_context: Arc<FontContext>,
+
+    /// What restyling changed in boxes that are otherwise preserved.
+    pub animated_changes: Mutex<AnimatedChanges>,
+
+    /// Whether restyling changed a style that text uses and boxes do not have, like `::selection`.
+    pub text_styles_changed: AtomicBool,
 
     /// A collection of `<iframe>` sizes to send back to script.
     pub iframe_sizes: Mutex<IFrameSizes>,

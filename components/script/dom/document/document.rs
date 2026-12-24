@@ -4649,6 +4649,12 @@ impl Document {
         &self.embedder_controls
     }
 
+    /// Whether the user is waiting for the next "update the rendering" of this [`Document`].
+    pub(crate) fn has_pending_input_or_scroll_events(&self) -> bool {
+        self.is_fully_active() &&
+            (self.event_handler.has_pending_input_events() || self.has_pending_scroll_events())
+    }
+
     /// Whether or not this [`Document`] has any pending scroll events to be processed during
     /// "update the rendering."
     fn has_pending_scroll_events(&self) -> bool {

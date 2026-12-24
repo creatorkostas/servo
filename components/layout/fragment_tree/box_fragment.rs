@@ -20,6 +20,8 @@ use style::computed_values::border_collapse::T as BorderCollapse;
 use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
+use webrender_api::PropertyBindingKey;
+use webrender_api::units::LayoutTransform;
 
 use super::{BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentFlags};
 use crate::SharedStyle;
@@ -93,6 +95,19 @@ pub(crate) struct BoxFragmentRareData {
     /// If the associated [`BoxFragment`] establishes a spatial node via CSS this holds the
     /// [`ScrollTreeNodeId`] for the generated node set during stacking context tree construction.
     pub generated_scroll_tree_node_id: Option<ScrollTreeNodeId>,
+
+    /// Whether only the transform of this fragment changed since the `StackingContextTree` was
+    /// built. If so, the next one makes it possible to change it without building another one.
+    pub transform_changed: bool,
+
+    /// The same as `transform_changed`, but for opacity and the display list.
+    pub opacity_changed: bool,
+
+    /// The reference frame of this fragment and the key for changing its transform.
+    pub transform_binding: Option<(ScrollTreeNodeId, PropertyBindingKey<LayoutTransform>)>,
+
+    /// The key for changing the opacity of this fragment in the current display list.
+    pub opacity_binding: Option<PropertyBindingKey<f32>>,
 }
 
 impl BoxFragmentRareData {
@@ -102,10 +117,8 @@ impl BoxFragmentRareData {
         specific_layout_info
             .map(|info| {
                 OnceBox::with_value(Box::new(AtomicRefCell::new(BoxFragmentRareData {
-                    resolved_sticky_insets: None,
                     specific_layout_info: Some(info),
-                    generated_clip_id: None,
-                    generated_scroll_tree_node_id: None,
+                    ..Default::default()
                 })))
             })
             .unwrap_or_default()
@@ -347,6 +360,7 @@ impl BoxFragment {
             rare_data.generated_clip_id = None;
             rare_data.generated_scroll_tree_node_id = None;
             rare_data.resolved_sticky_insets = None;
+            rare_data.transform_binding = None;
         }
     }
 
@@ -401,6 +415,13 @@ impl BoxFragment {
     pub(crate) fn clear_scrollable_overflow(&self) {
         self.scrollable_overflow_is_up_to_date
             .store(false, Ordering::Release);
+    }
+
+    /// The scrollable overflow if it was calculated since it was last cleared.
+    pub(crate) fn cached_scrollable_overflow(&self) -> Option<PhysicalRect<Au>> {
+        self.scrollable_overflow_is_up_to_date
+            .load(Ordering::Acquire)
+            .then(|| self.scrollable_overflow.get())
     }
 
     #[inline]

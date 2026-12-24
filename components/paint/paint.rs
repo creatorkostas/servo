@@ -186,8 +186,6 @@ bitflags! {
         const StartedFlinging = 1 << 4;
         /// A blinking text caret requires a redraw.
         const BlinkingCaret = 1 << 5;
-        /// The observers of the refresh driver wait for a paint after the next frame start.
-        const FrameStart = 1 << 6;
     }
 }
 
@@ -503,6 +501,16 @@ impl Paint {
                         display_list_info_receiver,
                         display_list_data_receiver,
                     );
+                }
+            },
+            PaintMessage::UpdateAnimatedValues {
+                webview_id,
+                pipeline_id,
+                transforms,
+                opacities,
+            } => {
+                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                    painter.update_animated_values(webview_id, pipeline_id, transforms, opacities);
                 }
             },
             PaintMessage::GenerateFrame(painter_ids) => {

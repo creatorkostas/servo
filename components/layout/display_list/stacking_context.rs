@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use app_units::Au;
 use embedder_traits::ViewportDetails;
@@ -54,6 +55,17 @@ use crate::geom::{
     PhysicalVec,
 };
 use crate::style_ext::{ComputedValuesExt, TransformExt};
+
+/// Make a key that is unique in all content processes and differs from the keys that `Paint` makes
+/// from `WebViewId`s, which do not use the highest bit.
+pub(super) fn new_property_binding_key<T>() -> wr::PropertyBindingKey<T> {
+    static NEXT_KEY: AtomicU32 = AtomicU32::new(0);
+    wr::PropertyBindingKey::new(
+        1 << 63 |
+            u64::from(std::process::id()) << 32 |
+            u64::from(NEXT_KEY.fetch_add(1, Ordering::Relaxed)),
+    )
+}
 
 #[derive(Clone)]
 pub(crate) struct ContainingBlock {
@@ -333,6 +345,7 @@ impl StackingContextTree {
         transform_style: wr::TransformStyle,
         transform: LayoutTransform,
         kind: wr::ReferenceFrameKind,
+        transform_binding: Option<wr::PropertyBindingKey<LayoutTransform>>,
     ) -> ScrollTreeNodeId {
         self.paint_info.scroll_tree.add_scroll_tree_node(
             Some(parent_scroll_node_id),
@@ -342,6 +355,7 @@ impl StackingContextTree {
                 transform_style,
                 transform: transform.into(),
                 kind,
+                transform_binding,
             }),
         )
     }
@@ -768,6 +782,11 @@ impl BoxFragment {
             )
             .origin
             .to_webrender();
+        let transform_changed = self
+            .rare_data
+            .get()
+            .is_some_and(|data| std::mem::take(&mut data.borrow_mut().transform_changed));
+        let transform_binding = transform_changed.then(new_property_binding_key);
         let new_spatial_id = stacking_context_tree.push_reference_frame(
             reference_frame_data.origin.to_webrender(),
             frame_origin_for_query,
@@ -777,7 +796,11 @@ impl BoxFragment {
             style.used_transform_style(self.base.flags).to_webrender(),
             reference_frame_data.transform,
             reference_frame_data.kind,
+            transform_binding,
         );
+        if let Some(transform_binding) = transform_binding {
+            self.ensure_rare_data().transform_binding = Some((new_spatial_id, transform_binding));
+        }
 
         // WebRender reference frames establish a new coordinate system at their
         // origin (the border box of the fragment). We need to ensure that any
@@ -1058,6 +1081,7 @@ impl BoxFragmentWithStyle<'_> {
             wr::ReferenceFrameKind::Perspective {
                 scrolling_relative_to,
             },
+            None, /* transform_binding */
         ))
     }
 
@@ -1417,6 +1441,82 @@ impl BoxFragment {
                 paired_with_perspective: false,
             },
         })
+    }
+
+    /// Update the current display list after only the transform and opacity of this fragment changed.
+    /// Returns false if a new display list is necessary, for instance because the fragment starts or
+    /// stops being visible, or because this is its first change. In that case its next changes can be
+    /// made this way. What changes without a running animation always needs a new display list, but
+    /// restyling also gives new styles to elements that did not change, like the one of an animated
+    /// `::before`.
+    pub(crate) fn update_animated_values(
+        &self,
+        old_style: &ComputedValues,
+        has_running_animation: bool,
+        paint_info: &mut PaintDisplayListInfo,
+    ) -> bool {
+        let style = self.style();
+        let flags = self.base.flags;
+        let (old_box, new_box) = (old_style.get_box(), style.get_box());
+        let transform_changed = old_box.transform != new_box.transform ||
+            old_box.rotate != new_box.rotate ||
+            old_box.scale != new_box.scale ||
+            old_box.translate != new_box.translate;
+        let old_opacity = old_style.get_effects().opacity;
+        let opacity = style.get_effects().opacity;
+        let opacity_changed = old_opacity != opacity;
+        if !transform_changed && !opacity_changed {
+            return true;
+        }
+        if !has_running_animation {
+            return false;
+        }
+
+        let (transform_binding, opacity_binding) = {
+            let mut rare_data = self.ensure_rare_data();
+            rare_data.transform_changed |= transform_changed;
+            rare_data.opacity_changed |= opacity_changed;
+            (rare_data.transform_binding, rare_data.opacity_binding)
+        };
+
+        // This fragment or an ancestor has a transform that cannot be inverted, such as `scale(0)`.
+        let not_displayed = self.spatial_tree_node.get().is_none();
+
+        let mut updated = true;
+        if transform_changed {
+            let has_transform = style.has_effective_transform(flags);
+            if old_style.has_effective_transform(flags) != has_transform {
+                updated = false;
+            } else if has_transform {
+                updated = match self.calculate_transform_matrix(&self.border_rect()) {
+                    Some(transform) if transform.is_invertible() => {
+                        transform_binding.is_some_and(|(id, binding)| {
+                            paint_info
+                                .scroll_tree
+                                .set_animated_transform(id, binding, transform)
+                        })
+                    },
+                    Some(_) => not_displayed,
+                    None => false,
+                };
+            }
+        }
+
+        if opacity_changed && !not_displayed {
+            // An opacity of one needs no stacking context, and paint timing ignores what has zero.
+            let same_kind = [0.0, 1.0]
+                .iter()
+                .all(|limit| (old_opacity == *limit) == (opacity == *limit));
+            let animated_opacity = paint_info
+                .animated_opacities
+                .iter_mut()
+                .find(|(binding, _)| Some(*binding) == opacity_binding);
+            match animated_opacity {
+                Some((_, value)) if same_kind => *value = opacity,
+                _ => updated = false,
+            }
+        }
+        updated
     }
 
     /// Returns the 4D matrix representing this fragment's transform.
