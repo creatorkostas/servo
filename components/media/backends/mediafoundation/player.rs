@@ -437,6 +437,9 @@ impl Worker {
                     }
                     if ticking {
                         self.tick();
+                    } else if self.has_video {
+                        // An engine that is never asked for frames gets stuck for good.
+                        self.has_new_frame();
                     }
                     if playing && self.last_position.elapsed() >= POSITION_INTERVAL {
                         self.update_position();
@@ -451,19 +454,24 @@ impl Worker {
         let _ = unsafe { self.shared.engine.0.Shutdown() };
     }
 
-    /// Shows the frame that is due, if there is a new one.
-    fn tick(&mut self) {
+    fn has_new_frame(&self) -> bool {
         let engine = &self.shared.engine.0;
         let mut time = 0;
         // The wrapper does not tell "a new frame" (S_OK) from "no new frame" (S_FALSE).
         let result =
             unsafe { (Interface::vtable(engine).OnVideoStreamTick)(engine.as_raw(), &mut time) };
+        result == S_OK
+    }
+
+    /// Shows the frame that is due, if there is a new one.
+    fn tick(&mut self) {
+        if !self.has_new_frame() {
+            return;
+        }
+        let engine = &self.shared.engine.0;
         let Some(video) = &mut self.video else {
             return;
         };
-        if result != S_OK {
-            return;
-        }
         if video.is_behind() {
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
             self.shared.wants_frame.store(true, Ordering::Relaxed);
