@@ -6,8 +6,9 @@ use std::cell::RefCell;
 use std::collections::hash_map::HashMap;
 use std::convert::TryFrom;
 use std::error::Error;
+use std::ops::Deref;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fmt, io};
 
 use futures::task::{Context, Poll};
@@ -31,7 +32,9 @@ use rustls::crypto::CryptoProvider;
 use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use servo_config::pref;
+use servo_url::ServoUrl;
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tower::Service;
 
 use crate::async_runtime::spawn_task;
@@ -667,7 +670,110 @@ impl Service<Destination> for ProxyConnector {
     }
 }
 
-pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
+type ServerConnector = InstrumentedConnector<ProxyConnector>;
+type ServerStream = InstrumentedStream<TokioIo<TcpStream>>;
+
+/// How long a connection opened by [`EarlyConnector::preconnect`] waits for its first request.
+const PRECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to assume that the client still has a connection it opened.
+const RECENT_CONNECTION: Duration = Duration::from_secs(60);
+
+struct RecentConnection {
+    opened: Instant,
+    /// A connection that no request has used yet.
+    unused: Option<oneshot::Receiver<Result<ServerStream, BoxError>>>,
+}
+
+/// Hands out connections that were opened before they were needed.
+#[derive(Clone)]
+pub struct EarlyConnector {
+    inner: ServerConnector,
+    recent: Arc<Mutex<HashMap<String, RecentConnection>>>,
+}
+
+impl EarlyConnector {
+    fn key(server: &Destination) -> String {
+        let authority = server.authority().map_or("", |authority| authority.as_str());
+        format!("{}://{authority}", server.scheme_str().unwrap_or(""))
+    }
+
+    /// Open a connection for the next request to this server, unless there was one recently.
+    /// <https://html.spec.whatwg.org/multipage/#preconnect>
+    pub(crate) fn preconnect(&self, url: &ServoUrl) {
+        let Ok(server) = url.origin().ascii_serialization().parse::<Destination>() else {
+            return;
+        };
+        let key = Self::key(&server);
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut recent = self.recent.lock();
+            recent.retain(|_, connection| connection.opened.elapsed() < RECENT_CONNECTION);
+            if recent.contains_key(&key) {
+                return;
+            }
+            let connection = RecentConnection {
+                opened: Instant::now(),
+                unused: Some(receiver),
+            };
+            recent.insert(key.clone(), connection);
+        }
+        let connecting = self.inner.clone().call(server);
+        let recent = self.recent.clone();
+        spawn_task(async move {
+            let _ = sender.send(connecting.await);
+            tokio::time::sleep(PRECONNECT_TIMEOUT).await;
+            if let Some(connection) = recent.lock().get_mut(&key) {
+                connection.unused = None;
+            }
+        });
+    }
+}
+
+impl Service<Destination> for EarlyConnector {
+    type Response = ServerStream;
+    type Error = BoxError;
+    type Future = std::pin::Pin<Box<dyn Future<Output = Result<ServerStream, BoxError>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, server: Destination) -> Self::Future {
+        let now = RecentConnection {
+            opened: Instant::now(),
+            unused: None,
+        };
+        let early = self
+            .recent
+            .lock()
+            .insert(Self::key(&server), now)
+            .and_then(|connection| connection.unused);
+        let mut inner = self.inner.clone();
+        Box::pin(async move {
+            if let Some(early) = early &&
+                let Ok(Ok(stream)) = early.await
+            {
+                return Ok(stream);
+            }
+            inner.call(server).await
+        })
+    }
+}
+
+/// The HTTP client, and its connector for opening connections before they are needed.
+#[derive(Clone)]
+pub struct ServoClient {
+    client: Client<EarlyConnector, BoxedBody>,
+    pub(crate) connector: EarlyConnector,
+}
+
+impl Deref for ServoClient {
+    type Target = Client<EarlyConnector, BoxedBody>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
 
 pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
@@ -676,8 +782,12 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
         .enable_http1()
         .enable_http2()
         .wrap_connector(ProxyConnector::new());
+    let connector = EarlyConnector {
+        inner: InstrumentedConnector::from(connector),
+        recent: Default::default(),
+    };
 
-    Client::builder(TokioExecutor {})
+    let client = Client::builder(TokioExecutor {})
         .http1_title_case_headers(true)
         // The default 16 KiB size is insufficient for certain sites like YouTube
         .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
@@ -690,5 +800,6 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
         // limit controls the maximum idle connections per host, which we still don't want to grow
         // without bound.
         .pool_max_idle_per_host(6)
-        .build(InstrumentedConnector::from(connector))
+        .build(connector.clone());
+    ServoClient { client, connector }
 }

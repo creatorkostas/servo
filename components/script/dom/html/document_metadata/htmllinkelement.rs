@@ -17,10 +17,11 @@ use net_traits::image_cache::{
     ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
 };
 use net_traits::request::{Destination, Initiator, ParserMetadata, RequestBuilder};
-use net_traits::{NetworkError, ReferrerPolicy};
+use net_traits::{CoreResourceMsg, FetchChannels, NetworkError, ReferrerPolicy};
 use script_bindings::cell::DomRefCell;
 use script_bindings::root::Dom;
 use servo_arc::Arc;
+use servo_base::generic_channel::GenericSend;
 use style::attr::AttrValue;
 use style::media_queries::MediaList as StyleMediaList;
 use style::stylesheets::Stylesheet;
@@ -332,6 +333,11 @@ impl VirtualMethods for HTMLLinkElement {
                     self.fetch_and_process_prefetch_link(&attr.value());
                 }
 
+                // https://html.spec.whatwg.org/multipage/#link-type-preconnect
+                if self.relations.get().contains(LinkRelations::PRECONNECT) {
+                    self.preconnect(&attr.value());
+                }
+
                 // https://html.spec.whatwg.org/multipage/#link-type-preload
                 // When the href attribute of the link element of an external resource link
                 // that is already browsing-context connected is changed.
@@ -489,6 +495,10 @@ impl VirtualMethods for HTMLLinkElement {
 
                 if relations.contains(LinkRelations::PREFETCH) {
                     self.fetch_and_process_prefetch_link(&href);
+                }
+
+                if relations.contains(LinkRelations::PRECONNECT) {
+                    self.preconnect(&href);
                 }
 
                 // https://html.spec.whatwg.org/multipage/#link-type-modulepreload
@@ -657,6 +667,25 @@ impl HTMLLinkElement {
         }
 
         true
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#link-type-preconnect>
+    fn preconnect(&self, href: &str) {
+        if href.is_empty() {
+            return;
+        }
+        let document = self.upcast::<Node>().owner_doc();
+        let Some(request) = self.processing_options().create_link_request(
+            self.owner_window().webview_id(),
+            &self.owner_global(),
+            &document,
+        ) else {
+            return;
+        };
+        let _ = self
+            .owner_global()
+            .resource_threads()
+            .send(CoreResourceMsg::Fetch(request, FetchChannels::Preconnect));
     }
 
     /// The `fetch and process the linked resource` algorithm for [`rel="prefetch"`](https://html.spec.whatwg.org/multipage/#link-type-prefetch)

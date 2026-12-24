@@ -788,6 +788,8 @@ pub enum FetchChannels {
     /// If the fetch is just being done to populate the cache,
     /// not because the data is needed now.
     Prefetch,
+    /// Do not fetch anything, only connect to the server for later requests.
+    Preconnect,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

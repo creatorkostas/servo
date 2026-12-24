@@ -59,6 +59,7 @@ use crate::fetch::fetch_params::{FetchParams, SharedPreloadedResources};
 use crate::fetch::methods::{
     AutoRequestBodyStreamCloser, CancellationListener, FetchContext,
     SharedInflightKeepAliveRecords, WebSocketChannel, fetch,
+    should_request_be_blocked_due_to_a_bad_port,
     transfers_request_body_stream_to_later_manual_redirect,
 };
 use crate::filemanager_thread::FileManager;
@@ -431,6 +432,9 @@ impl ResourceChannelManager {
                     Arc::new(Default::default()),
                     protocols,
                 ),
+                FetchChannels::Preconnect => {
+                    self.resource_manager.preconnect(request_builder, http_state)
+                },
             },
             CoreResourceMsg::Cancel(request_ids) => {
                 for cancellation_listener in request_ids
@@ -894,6 +898,35 @@ impl CoreResourceManager {
                 context
                     .filemanager
                     .invalidate_token(&context.file_token, id);
+            }
+        });
+    }
+
+    /// Open a connection for later requests, if the embedder would let this request through.
+    fn preconnect(&self, request_builder: RequestBuilder, http_state: &Arc<HttpState>) {
+        let http_state = http_state.clone();
+        let request_interceptor = self.request_interceptor.clone();
+        let mut request = request_builder.build();
+        spawn_task(async move {
+            http_state
+                .hsts_list
+                .read()
+                .apply_hsts_rules(request.current_url_mut());
+            if !matches!(request.current_url().scheme(), "http" | "https") ||
+                should_request_be_blocked_due_to_a_bad_port(&request.current_url())
+            {
+                return;
+            }
+            let mut response = None;
+            let timing = ResourceFetchTiming::new(request.timing_type()).into();
+            request_interceptor
+                .intercept_request(&mut request, &mut response, &timing)
+                .await;
+            if response.is_none() {
+                http_state
+                    .client
+                    .connector
+                    .preconnect(&request.current_url());
             }
         });
     }
