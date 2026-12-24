@@ -205,6 +205,10 @@ pub struct LayoutThread {
     /// The fragment tree.
     fragment_tree: RefCell<Option<Rc<FragmentTree>>>,
 
+    /// The fragment tree the current stacking context tree was built from, once layout has
+    /// replaced it. Kept so that its fragments can be freed on another thread.
+    replaced_fragment_tree: RefCell<Option<Rc<FragmentTree>>>,
+
     /// The [`StackingContextTree`] cached from previous layouts.
     stacking_context_tree: RefCell<Option<StackingContextTree>>,
 
@@ -929,6 +933,7 @@ impl LayoutThread {
             need_new_stacking_context_tree: Cell::new(false),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
+            replaced_fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
             paint_api: config.paint_api,
             stylist: Stylist::new(device, QuirksMode::NoQuirks),
@@ -1172,7 +1177,10 @@ impl LayoutThread {
         if self.build_stacking_context_tree_for_reflow(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
         }
-        if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
+        let built_display_list = self.free_replaced_fragment_tree_during(|| {
+            self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics)
+        });
+        if built_display_list {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
         }
         if self.handle_update_scroll_node_request(&reflow_request) {
@@ -1524,7 +1532,13 @@ impl LayoutThread {
             run_layout()
         });
 
-        *self.fragment_tree.borrow_mut() = Some(fragment_tree);
+        // If one is kept already, no stacking context tree was built from the later ones.
+        let old_fragment_tree = self.fragment_tree.borrow_mut().replace(fragment_tree);
+        let mut replaced_fragment_tree = self.replaced_fragment_tree.borrow_mut();
+        if replaced_fragment_tree.is_none() {
+            *replaced_fragment_tree = old_fragment_tree;
+        }
+        drop(replaced_fragment_tree);
 
         if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
             println!(
@@ -1778,6 +1792,32 @@ impl LayoutThread {
         })
     }
 
+    /// Run the given work while a style thread frees the fragment tree that was replaced, if
+    /// the stacking context tree no longer uses it. This only returns when both are done, as
+    /// styles must not be freed while the rule tree is garbage collected.
+    fn free_replaced_fragment_tree_during<T>(&self, work: impl FnOnce() -> T) -> T {
+        if self.need_new_stacking_context_tree.get() {
+            return work();
+        }
+        let Some(fragment_tree) = self
+            .replaced_fragment_tree
+            .borrow_mut()
+            .take()
+            .and_then(Rc::into_inner)
+        else {
+            return work();
+        };
+        // The lock is not kept: this job uses none of the thread-local state it protects.
+        let pool = *STYLE_THREAD_POOL.lock();
+        match pool.pool().as_ref() {
+            Some(pool) => pool.in_place_scope(|scope| {
+                scope.spawn(move |_| drop(fragment_tree));
+                work()
+            }),
+            None => work(),
+        }
+    }
+
     /// Clear all cached layout trees and send an empty display list to paint (if necessary).
     fn maybe_clear_layout_trees_and_send_empty_display_list(
         &self,
@@ -1786,6 +1826,7 @@ impl LayoutThread {
         // Clear layout trees.
         self.box_tree.borrow_mut().take();
         self.fragment_tree.borrow_mut().take();
+        self.replaced_fragment_tree.borrow_mut().take();
         self.stacking_context_tree.borrow_mut().take();
         self.need_new_display_list.set(false);
 
