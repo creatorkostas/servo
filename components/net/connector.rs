@@ -53,7 +53,9 @@ impl ServoHttpConnector {
     fn new() -> ServoHttpConnector {
         let mut inner = HyperHttpConnector::new();
         inner.enforce_http(false);
-        inner.set_happy_eyeballs_timeout(None);
+        // A request is often the last small write after a TLS handshake. Without this Windows holds
+        // it back until the server has acknowledged the handshake.
+        inner.set_nodelay(true);
         inner.set_connect_timeout(Some(Duration::from_secs(pref!(network_connection_timeout))));
         ServoHttpConnector { inner }
     }
