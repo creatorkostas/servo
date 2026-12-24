@@ -418,6 +418,49 @@ impl Element {
         }
     }
 
+    /// Restyle the elements whose `:has()` selectors may match differently after a change to
+    /// this element or to its list of children.
+    ///
+    /// shortcut: this restyles every anchor whose search may have reached this element, even if
+    /// its selector does not depend on the change. Use Stylo's `RelativeSelectorInvalidator`
+    /// when `:has()` on elements with many descendants gets too slow.
+    fn restyle_relative_selector_anchors(&self, no_gc: &NoGC) {
+        let node = self.upcast::<Node>();
+        if !servo_config::pref!(layout_css_has_selector_enabled) || !node.is_connected() {
+            return;
+        }
+        for ancestor in node.inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No) {
+            Self::restyle_relative_selector_anchors_up_to_sibling(no_gc, &ancestor);
+        }
+    }
+
+    /// Restyle the given node and the siblings before it that may anchor a `:has()` selector.
+    fn restyle_relative_selector_anchors_up_to_sibling(no_gc: &NoGC, node: &Node) {
+        for sibling in node.inclusively_preceding_siblings_unrooted(no_gc) {
+            let Some(element) = sibling.downcast::<Element>() else {
+                continue;
+            };
+
+            let flags = element.get_selector_flags();
+            if flags.intersects(ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT) {
+                // The style of descendants, later siblings and their descendants may change.
+                let parent = sibling.GetParentElement();
+                element
+                    .owner_document_unrooted(no_gc)
+                    .ensure_pending_restyle(parent.as_deref().unwrap_or(element))
+                    .hint
+                    .insert(RestyleHint::restyle_subtree());
+            } else if flags.intersects(ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR) {
+                element.restyle(no_gc, NodeDamage::Style);
+            }
+
+            // A search through siblings marks each one that it visits, starting with the anchor.
+            if !flags.intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING) {
+                break;
+            }
+        }
+    }
+
     pub(crate) fn has_dirty_descendants(&self) -> bool {
         self.upcast::<Node>()
             .get_flag(NodeFlags::HAS_DIRTY_DESCENDANTS)
@@ -2618,6 +2661,7 @@ impl Element {
         self.upcast::<Node>()
             .owner_doc_unrooted(no_gc)
             .element_attr_will_change(self, attr);
+        self.restyle_relative_selector_anchors(no_gc);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
@@ -5593,6 +5637,13 @@ impl VirtualMethods for Element {
             s.children_changed(cx, mutation);
         }
 
+        if !matches!(mutation, ChildrenMutation::ChangeText) {
+            self.restyle_relative_selector_anchors(cx.no_gc());
+            if let Some(previous_child) = mutation.previous_child() {
+                Self::restyle_relative_selector_anchors_up_to_sibling(cx.no_gc(), previous_child);
+            }
+        }
+
         let flags = self.get_selector_flags();
         if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
             // All children of this node need to be restyled when any child changes.
@@ -5849,6 +5900,7 @@ impl Element {
         }
 
         self.state.set(state);
+        self.restyle_relative_selector_anchors(no_gc);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-selector-active>
