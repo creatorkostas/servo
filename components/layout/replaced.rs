@@ -150,6 +150,65 @@ pub(crate) struct VideoInfo {
     pub poster_or_src_url: Option<ServoUrl>,
 }
 
+/// <https://svgwg.org/svg2-draft/coords.html#PreserveAspectRatioAttribute>
+#[derive(Debug, MallocSizeOf)]
+pub(crate) struct PreserveAspectRatio {
+    /// The part of the free space to leave before the content in each axis, or `None` if the
+    /// content is stretched to fill the viewport.
+    align: Option<(f32, f32)>,
+    slice: bool,
+}
+
+impl PreserveAspectRatio {
+    fn parse(value: &str) -> Self {
+        let mut parts = value.split_ascii_whitespace();
+        let align = match parts.next().unwrap_or_default() {
+            "none" => None,
+            "xMinYMin" => Some((0., 0.)),
+            "xMidYMin" => Some((0.5, 0.)),
+            "xMaxYMin" => Some((1., 0.)),
+            "xMinYMid" => Some((0., 0.5)),
+            "xMaxYMid" => Some((1., 0.5)),
+            "xMinYMax" => Some((0., 1.)),
+            "xMidYMax" => Some((0.5, 1.)),
+            "xMaxYMax" => Some((1., 1.)),
+            _ => Some((0.5, 0.5)),
+        };
+        Self {
+            align,
+            slice: parts.next() == Some("slice"),
+        }
+    }
+
+    /// Place content with the given ratio in the viewport.
+    fn fit(&self, viewport: PhysicalRect<Au>, width_over_height: f32) -> PhysicalRect<Au> {
+        let Some((align_x, align_y)) = self.align else {
+            return viewport;
+        };
+
+        let (width, height) = (viewport.width(), viewport.height());
+        let width_for_height = height.scale_by(width_over_height);
+        let size = if (width_for_height <= width) != self.slice {
+            PhysicalSize::new(width_for_height, height)
+        } else {
+            PhysicalSize::new(width, width.scale_by(1. / width_over_height))
+        };
+
+        // Do not move or resize the content because of rounding errors.
+        let free_width = width - size.width;
+        let free_height = height - size.height;
+        if free_width.abs() < Au::from_px(1) && free_height.abs() < Au::from_px(1) {
+            return viewport;
+        }
+
+        let origin = PhysicalPoint::new(
+            viewport.origin.x + free_width.scale_by(align_x),
+            viewport.origin.y + free_height.scale_by(align_y),
+        );
+        PhysicalRect::new(origin, size)
+    }
+}
+
 #[derive(Debug, MallocSizeOf)]
 pub(crate) enum ReplacedContentKind {
     Image(ImageInfo),
@@ -159,6 +218,7 @@ pub(crate) enum ReplacedContentKind {
     SVGElement {
         vector_image: Option<VectorImage>,
         has_viewbox: bool,
+        preserve_aspect_ratio: PreserveAspectRatio,
     },
     Audio,
 }
@@ -323,6 +383,9 @@ impl ReplacedContents {
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox: svg_data.view_box_ratio.is_some(),
+                preserve_aspect_ratio: PreserveAspectRatio::parse(
+                    svg_data.preserve_aspect_ratio.map_or("", |value| &**value),
+                ),
             },
             natural_size,
         )
@@ -635,6 +698,7 @@ impl ReplacedContents {
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox,
+                preserve_aspect_ratio,
             } => {
                 let Some(vector_image) = vector_image else {
                     return vec![];
@@ -654,7 +718,9 @@ impl ReplacedContents {
                             .map_or(MAX_AU, Au::from_px),
                     )
                     .into();
-                };
+                } else if let Some(ratio) = self.natural_size.ratio {
+                    rect = preserve_aspect_ratio.fit(rect, ratio);
+                }
 
                 let scale = layout_context.style_context.device_pixel_ratio();
                 let raster_size = Size2D::new(

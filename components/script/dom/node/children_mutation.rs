@@ -73,6 +73,17 @@ impl<'a> ChildrenMutation<'a> {
         }
     }
 
+    /// Get the child that precedes the added or removed children.
+    pub(crate) fn previous_child(&self) -> Option<&Node> {
+        match *self {
+            ChildrenMutation::Append { prev } | ChildrenMutation::Insert { prev, .. } => Some(prev),
+            ChildrenMutation::Replace { prev, .. } => prev,
+            ChildrenMutation::Prepend { .. } |
+            ChildrenMutation::ReplaceAll |
+            ChildrenMutation::ChangeText => None,
+        }
+    }
+
     /// If nodes were added or removed at the start or end of a container, return any
     /// previously-existing child whose ":first-child" or ":last-child" status *may* have changed.
     ///

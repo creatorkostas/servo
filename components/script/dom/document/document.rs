@@ -179,6 +179,7 @@ use crate::dom::history::History;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlbaseelement::HTMLBaseElement;
+use crate::dom::html::htmlallcollection::HTMLAllCollection;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlembedelement::HTMLEmbedElement;
@@ -489,6 +490,7 @@ pub(crate) struct Document {
     links: MutNullableDom<HTMLCollection>,
     forms: MutNullableDom<HTMLCollection>,
     scripts: MutNullableDom<HTMLCollection>,
+    all: MutNullableDom<HTMLAllCollection>,
     anchors: MutNullableDom<HTMLCollection>,
     applets: MutNullableDom<HTMLCollection>,
     /// Information about the `<iframes>` in this [`Document`].
@@ -4428,6 +4430,7 @@ impl Document {
             links: Default::default(),
             forms: Default::default(),
             scripts: Default::default(),
+            all: Default::default(),
             anchors: Default::default(),
             applets: Default::default(),
             iframes: IFrameCollection::new(),
@@ -6847,6 +6850,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 element.is::<HTMLScriptElement>()
             })
         })
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-document-all>
+    fn All(&self, cx: &mut JSContext) -> DomRoot<HTMLAllCollection> {
+        self.all
+            .or_init(|| HTMLAllCollection::new(cx, &self.window, self.upcast()))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-anchors>

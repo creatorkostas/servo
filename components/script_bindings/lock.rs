@@ -22,6 +22,11 @@ impl<T> ThreadUnsafeOnceLock<T> {
         assert!(self.0.set(val).is_ok());
     }
 
+    /// Get a reference to the value inside this lock, initializing it first if necessary.
+    pub fn get_or_init(&self, init: impl FnOnce() -> T) -> &T {
+        self.0.get_or_init(init)
+    }
+
     /// Get a reference to the value inside this lock. Panics if the lock has not been initialized.
     ///
     /// # Safety

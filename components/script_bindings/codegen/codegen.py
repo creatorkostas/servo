@@ -3463,7 +3463,9 @@ class CGWrapMethod(CGAbstractMethod):
         else:
             proxy_handler = "None"
         proto_object_fn = "GetProtoObject::<D>"
-        if self.descriptor.proxy:
+        if self.descriptor.interface.identifier.name == "HTMLAllCollection":
+            c = "Some(crate::wrap::emulates_undefined_proxy_class())"
+        elif self.descriptor.proxy:
             c = "None"
         else:
             c = "Some(&Class.get().base)"

@@ -231,6 +231,8 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
         let width = element.get_attr_for_layout(&ns!(), &local_name!("width"));
         let height = element.get_attr_for_layout(&ns!(), &local_name!("height"));
         let view_box_ratio = self.unsafe_get().viewbox_ratio.get();
+        let preserve_aspect_ratio =
+            element.get_attr_for_layout(&ns!(), &local_name!("preserveAspectRatio"));
         SVGElementData {
             source: self
                 .unsafe_get()
@@ -240,6 +242,7 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
             width,
             height,
             view_box_ratio,
+            preserve_aspect_ratio,
             svg_id,
         }
     }
