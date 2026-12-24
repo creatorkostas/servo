@@ -221,6 +221,16 @@ pub struct SerializableDisplayListPayload {
 #[derive(Clone, Deserialize, MallocSizeOf, Serialize)]
 pub struct CrossProcessPaintApi(GenericCallback<PaintMessage>);
 
+/// WebRender keeps a display list for as long as its page exists, and the buffers of the
+/// display list grew by doubling. This copies one that is far too large.
+/// `Vec::shrink_to_fit` would leave that to the allocator, which may keep the block.
+fn without_spare_capacity(bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.capacity() - bytes.len() > bytes.len() / 8 {
+        return bytes.as_slice().to_vec();
+    }
+    bytes
+}
+
 impl CrossProcessPaintApi {
     /// Create a new [`CrossProcessPaintApi`] struct.
     pub fn new(callback: GenericCallback<PaintMessage>) -> Self {
@@ -352,8 +362,8 @@ impl CrossProcessPaintApi {
             return;
         }
         let display_list_data = SerializableDisplayListPayload {
-            items_data: display_list_data.items_data,
-            spatial_tree: display_list_data.spatial_tree,
+            items_data: without_spare_capacity(display_list_data.items_data),
+            spatial_tree: without_spare_capacity(display_list_data.spatial_tree),
         };
 
         if let Err(error) = display_list_data_sender.send(display_list_data) {
