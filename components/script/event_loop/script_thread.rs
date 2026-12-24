@@ -1328,14 +1328,22 @@ impl ScriptThread {
             return;
         }
 
-        // There are two possibilities: rendering needs to be updated or we are
+        // Scrolling, typing and the mouse should not wait for ticks that never come without
+        // animations. They are only kept from running more often than a screen can show.
+        //
+        // Otherwise there are two possibilities: rendering needs to be updated or we are
         // scheduling a new animation tick because animations are running, but
         // not changing the DOM. In the later case we can wait a bit longer
         // until the next "update the rendering" call as it's more efficient to
         // slow down rAFs that don't change the DOM.
-        //
-        // TODO: Should either of these delays be reduced to also reduce update latency?
-        let animation_delay = if running_animations && !needs_rendering_update {
+        let animation_delay = if !running_animations &&
+            self.documents
+                .borrow()
+                .iter()
+                .any(|(_, document)| document.has_pending_input_or_scroll_events())
+        {
+            Duration::from_millis(1000 / 120)
+        } else if running_animations && !needs_rendering_update {
             // 30 milliseconds (33 FPS) is used here as the rendering isn't changing
             // so it isn't a problem to slow down rAF callback calls. In addition, this allows
             // renderer-based ticks to arrive first.
