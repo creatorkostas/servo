@@ -32,6 +32,7 @@ use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::properties::style_structs::Border;
+use style::queries::values::PrefersColorScheme;
 use style::values::computed::basic_shape::ClipPath as ComputedClipPath;
 use style::values::computed::{
     BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
@@ -40,6 +41,7 @@ use style::values::computed::{
 use style::values::generics::NonNegative;
 use style::values::generics::color::ColorOrAuto;
 use style::values::generics::rect::Rect as StyleRect;
+use style::values::specified::color::ColorSchemeFlags;
 use style::values::specified::text::TextDecorationLine;
 use style_traits::{CSSPixel as StyloCSSPixel, DevicePixel as StyloDevicePixel};
 use webrender_api::units::{
@@ -151,6 +153,9 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// and is the focused frame in the frame tree.
     frame_focused: bool,
 
+    /// The color scheme the user prefers, or `None` in an `<iframe>`, whose canvas is transparent.
+    preferred_canvas_color_scheme: Option<PrefersColorScheme>,
+
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
     glyph_buffer: Vec<GlyphInstance>,
@@ -206,6 +211,7 @@ impl DisplayListBuilder<'_> {
         paint_timing_handler: &mut PaintTimingHandler,
         reflow_statistics: &mut ReflowStatistics,
         frame_focused: bool,
+        preferred_canvas_color_scheme: Option<PrefersColorScheme>,
     ) -> BuiltDisplayList {
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
@@ -251,6 +257,7 @@ impl DisplayListBuilder<'_> {
             container_timing_enabled: pref!(container_timing_enabled),
             shell_background_color,
             frame_focused,
+            preferred_canvas_color_scheme,
             glyph_buffer: Vec::new(),
         };
 
@@ -1077,12 +1084,6 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             }
         };
 
-        // This can happen if the root fragment does not have a `<body>` child (either because it is
-        // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
-        if source_style.background_is_transparent() {
-            return;
-        }
-
         // The painting area is theoretically the infinite 2D plane,
         // but we need a rectangle with finite coordinates.
         //
@@ -1094,6 +1095,27 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .initial_containing_block
             .union(&self.fragment_tree.scrollable_overflow())
             .to_webrender();
+
+        // The canvas of a document with a dark color scheme is dark, whatever is painted on it.
+        // See <https://drafts.csswg.org/css-color-adjust/#color-scheme-effect>.
+        let schemes = fragment.style().get_inherited_ui().color_scheme_bits();
+        let canvas_is_dark = self.preferred_canvas_color_scheme.is_some_and(|preferred| {
+            schemes.contains(ColorSchemeFlags::DARK) &&
+                (!schemes.contains(ColorSchemeFlags::LIGHT) ||
+                    preferred == PrefersColorScheme::Dark)
+        });
+        if canvas_is_dark {
+            // This is Stylo's dark `Canvas` system color.
+            let common = self.common_properties(state, painting_area, &source_style);
+            let color = rgba(AbsoluteColor::srgb_legacy(30, 30, 30, 1.0));
+            self.wr().push_rect(&common, painting_area, color);
+        }
+
+        // This can happen if the root fragment does not have a `<body>` child (either because it is
+        // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
+        if source_style.background_is_transparent() {
+            return;
+        }
 
         let background_color =
             source_style.resolve_color(&source_style.get_background().background_color);

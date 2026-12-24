@@ -1,4 +1,7 @@
+/* shortcut: `normal` should follow the page's `<meta name=color-scheme>`, but Stylo takes it for
+   the user's preference, which made text light on pages that only have a light design. */
 :root {
+  color-scheme: light;
   color: CanvasText;
 }
 
