@@ -23,7 +23,7 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::http_status::HttpStatus;
 use net_traits::request::{CacheMode, Request};
-use net_traits::response::{Response, ResponseBody};
+use net_traits::response::{CacheState, Response, ResponseBody};
 use net_traits::{CacheEntryDescriptor, Metadata, ResourceFetchTiming};
 use parking_lot::{Mutex as ParkingLotMutex, RwLock as ParkingLotRwLock};
 use quick_cache::sync::{Cache, PlaceholderGuard};
@@ -35,6 +35,7 @@ use servo_url::ServoUrl;
 use tokio::sync::mpsc::{UnboundedSender as TokioSender, unbounded_channel as unbounded};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock as TokioRwLock};
 
+use crate::async_runtime::spawn_task;
 use crate::disk_cache::DiskCache;
 use crate::fetch::methods::{Data, DoneChannel};
 
@@ -156,6 +157,11 @@ pub struct CachedResource {
 impl CachedResource {
     pub(crate) fn is_done(&self) -> bool {
         self.body.lock().is_done()
+    }
+
+    /// Whether the whole body arrived.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.is_done() && !self.aborted.load(Ordering::Acquire)
     }
 
     /// Whether this [`CachedResource`] can be used to answer the given `Request`. This
@@ -319,13 +325,13 @@ impl HttpCache {
         let size = pref!(network_http_cache_size)
             .try_into()
             .expect("http_cache_size needs to fit into u64");
-        let (disk_cache, lifecycle) = DiskCache::new(assignment);
+        let disk_cache = DiskCache::new(assignment);
         let memory_cache = Cache::with(
             size,
             size as u64,
             UnitWeighter,
             DefaultHashBuilder::default(),
-            lifecycle,
+            MemoryCacheLifecycle,
         );
 
         Self {
@@ -354,16 +360,7 @@ impl HttpCache {
 
 #[derive(Clone)]
 /// The lifecycle hooks of the HttpCache.
-/// Responsible for moving data to the disk.
-pub struct MemoryCacheLifecycle {
-    pub(crate) disk_cache: Option<StdArc<DiskCache>>,
-}
-
-impl MemoryCacheLifecycle {
-    pub(crate) fn empty() -> MemoryCacheLifecycle {
-        MemoryCacheLifecycle { disk_cache: None }
-    }
-}
+pub struct MemoryCacheLifecycle;
 
 impl Lifecycle<CacheKey, CacheEntry> for MemoryCacheLifecycle {
     type RequestState = ();
@@ -379,12 +376,8 @@ impl Lifecycle<CacheKey, CacheEntry> for MemoryCacheLifecycle {
         pinned
     }
 
-    fn on_evict(&self, _state: &mut Self::RequestState, key: CacheKey, value: CacheEntry) {
+    fn on_evict(&self, _state: &mut Self::RequestState, key: CacheKey, _value: CacheEntry) {
         info!("Evicting {key:?} from memory cache");
-        if let Some(disk_cache_data) = &self.disk_cache {
-            let disk_cache_data = disk_cache_data.clone();
-            tokio::spawn(async move { disk_cache_data.store(key, value).await });
-        }
     }
 }
 
@@ -1071,6 +1064,24 @@ impl HttpCache {
                 let _ = done_sender.send(to_send.clone());
             }
         }
+        drop(lock);
+
+        // The response is complete now. Keep it for the next start, unless it came from here.
+        if let Some(disk_cache) = &self.disk_cache &&
+            request.method == Method::GET &&
+            !actual_response.is_network_error() &&
+            !matches!(actual_response.cache_state, CacheState::Local)
+        {
+            let disk_cache = disk_cache.clone();
+            spawn_task(async move { disk_cache.store(entry_key, cached_resources).await });
+        }
+    }
+
+    /// Removes a response that must not be used again from the disk.
+    pub(crate) fn remove_from_disk(&self, key: &CacheKey) {
+        if let Some(disk_cache) = &self.disk_cache {
+            disk_cache.remove(key);
+        }
     }
 
     /// Returns descriptors for cache entries currently stored in this cache.
@@ -1140,6 +1151,7 @@ impl HttpCache {
     }
 
     async fn invalidate_entry(&self, key: &CacheKey) {
+        self.remove_from_disk(key);
         if let Some(entry) = self.entries.get(key) {
             let mut guarded_resources = entry.write().await;
             invalidate_cached_resources(guarded_resources.as_mut_slice());
@@ -1157,7 +1169,7 @@ impl HttpCache {
         let guard = guard_or_value.unwrap_err();
 
         if let Some(disk_cache) = &self.disk_cache {
-            if let Some(response) = disk_cache.get(entry_key).await {
+            if let Some(response) = disk_cache.get(&entry_key) {
                 if guard.insert(response.clone()).is_err() {
                     error!(
                         "Cache guard is invalid. This should not happen. Cache will be in inconsistent state."

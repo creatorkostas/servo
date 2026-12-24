@@ -1657,6 +1657,7 @@ async fn http_network_or_cache_fetch(
                 if let Some(guard) = cache_guard.try_as_mut() {
                     invalidate_cached_resources(guard);
                 }
+                context.state.http_cache.remove_from_disk(&request_key);
                 context
                     .state
                     .http_cache
@@ -2414,6 +2415,7 @@ async fn http_network_fetch(
     let _ = done_sender.send(Data::ContentLength(prealloc_size));
     *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
     let response_body2 = response_body.clone();
+    let aborted = response.aborted.clone();
 
     spawn_task(
         response_stream
@@ -2470,6 +2472,8 @@ async fn http_network_fetch(
                 future::ready(Ok(()))
             })
             .map_err(move |error| {
+                // The cache must not answer other requests with a part of the body.
+                aborted.store(true, Ordering::Release);
                 if let std::io::ErrorKind::InvalidData = error.kind() {
                     debug!("Content decompression error for {:?}", url2);
                     let _ = done_sender3.send(Data::Error(NetworkError::DecompressionError));
