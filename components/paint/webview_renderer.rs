@@ -5,12 +5,12 @@
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
+use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use embedder_traits::{
     AnimationState, InputEvent, InputEventAndId, InputEventId, InputEventResult,
     PaintHitTestResult, Scroll, TouchEvent, TouchEventType, ViewportDetails, WebViewPoint,
-    WheelEvent,
 };
 use euclid::{Box2D, Rect, Scale, Size2D, Vector2D};
 use log::{debug, warn};
@@ -29,7 +29,7 @@ use servo_geometry::{DeviceIndependentPixel, FastLayoutTransform, au_rect_to_f32
 use style_traits::CSSPixel;
 use webrender::RenderApi;
 use webrender_api::units::{
-    Au, DevicePixel, DevicePoint, DeviceRect, DeviceVector2D, LayoutTransform, LayoutVector2D,
+    Au, DevicePixel, DevicePoint, DeviceRect, LayoutTransform, LayoutVector2D,
     RectExt,
 };
 use webrender_api::{DocumentId, ExternalScrollId, PropertyBindingKey, ScrollLocation};
@@ -43,6 +43,7 @@ use crate::touch::{
     PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking, TouchMoveAllowed,
     TouchSequenceState,
 };
+use crate::wheel::{WheelRefreshDriverObserver, WheelScroll};
 
 #[derive(Clone, Copy)]
 pub(crate) struct ScrollEvent {
@@ -100,10 +101,8 @@ pub(crate) struct WebViewRenderer {
     pub pipelines: FxHashMap<PipelineId, PipelineDetails>,
     /// Pending scroll/zoom events.
     pending_scroll_zoom_events: Vec<ScrollZoomEvent>,
-    /// A map of pending wheel events. These are events that have been sent to script,
-    /// but are waiting for processing. When they are handled by script, they may trigger
-    /// scroll events depending on whether `preventDefault()` was called on the event.
-    pending_wheel_events: FxHashMap<InputEventId, WheelEvent>,
+    /// Mouse wheels that wait for script to answer, and the scrolling they still have to do.
+    wheel_scroll: WheelScroll,
     /// Touch input state machine
     touch_handler: TouchHandler,
     /// "Desktop-style" zoom that resizes the viewport to fit the window.
@@ -159,7 +158,7 @@ impl WebViewRenderer {
             pipelines: Default::default(),
             touch_handler: TouchHandler::new(webview_id),
             pending_scroll_zoom_events: Default::default(),
-            pending_wheel_events: Default::default(),
+            wheel_scroll: Default::default(),
             page_zoom: DEFAULT_PAGE_ZOOM,
             pinch_zoom: PinchZoom::new(rect),
             hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
@@ -493,8 +492,16 @@ impl WebViewRenderer {
         }
 
         if let InputEvent::Wheel(wheel_event) = event_and_id.event {
-            self.pending_wheel_events
-                .insert(event_and_id.id, wheel_event);
+            let mut can_be_prevented = false;
+            self.for_each_connected_pipeline(&mut |pipeline| {
+                can_be_prevented |= pipeline.has_blocking_wheel_listener
+            });
+            if can_be_prevented {
+                self.wheel_scroll.wait_for_script(event_and_id.id, wheel_event);
+            } else {
+                self.wheel_scroll.scroll(wheel_event);
+            }
+            self.observe_frames_for_wheel_scroll();
         }
 
         self.dispatch_input_event_with_hit_testing(render_api, event_and_id)
@@ -1204,14 +1211,31 @@ impl WebViewRenderer {
                 );
         }
 
-        if let Some(wheel_event) = self.pending_wheel_events.remove(&id) &&
-            !result.contains(InputEventResult::DefaultPrevented)
-        {
-            // A scroll delta for a wheel event is the inverse of the wheel delta.
-            let scroll_delta =
-                DeviceVector2D::new(-wheel_event.delta.x as f32, -wheel_event.delta.y as f32);
-            self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
+        self.wheel_scroll
+            .answered(id, result.contains(InputEventResult::DefaultPrevented));
+        self.observe_frames_for_wheel_scroll();
+    }
+
+    pub(crate) fn set_has_blocking_wheel_listener(&mut self, pipeline_id: PipelineId) {
+        self.ensure_pipeline_details(pipeline_id)
+            .has_blocking_wheel_listener = true;
+    }
+
+    fn observe_frames_for_wheel_scroll(&mut self) {
+        if self.wheel_scroll.start_observing() {
+            self.refresh_driver
+                .add_observer(Rc::new(WheelRefreshDriverObserver {
+                    webview_id: self.id,
+                }));
         }
+    }
+
+    /// Scroll by what the mouse wheel asks for in this frame. Returns `false` when all is done.
+    pub(crate) fn update_wheel_scroll_at_new_frame_start(&mut self) -> bool {
+        if let Some((delta, point)) = self.wheel_scroll.next_step(Instant::now()) {
+            self.notify_scroll_event(Scroll::Delta(delta.into()), point);
+        }
+        self.wheel_scroll.keep_observing()
     }
 
     /// Get the transform from page to device pixels of this [`WebViewRenderer`]

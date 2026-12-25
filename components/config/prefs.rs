@@ -278,6 +278,8 @@ pub struct Preferences {
     /// useful when modifying the shaders, to ensure they all compile after each change is
     /// made.
     pub gfx_precache_shaders: bool,
+    /// Whether the mouse wheel scrolls smoothly instead of jumping.
+    pub gfx_smooth_wheel_scrolling_enabled: bool,
     /// Whether or not antialiasing is enabled for text rendering.
     pub gfx_text_antialiasing_enabled: bool,
     /// Whether or not subpixel antialiasing is enabled for text rendering.
@@ -556,6 +558,7 @@ impl Preferences {
             fonts_serif: String::new(),
             fonts_shaping_backend: String::new(),
             gfx_precache_shaders: false,
+            gfx_smooth_wheel_scrolling_enabled: false,
             gfx_text_antialiasing_enabled: true,
             gfx_subpixel_text_antialiasing_enabled: true,
             gfx_texture_swizzling_enabled: true,

@@ -82,6 +82,8 @@ pub(crate) struct MediaFrameRenderer {
     current_frame_holder: Option<FrameHolder>,
     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
     poster_frame: Option<MediaFrame>,
+    /// The image that layout put on the page last.
+    pub(crate) presented: Option<ImageKey>,
 }
 
 impl MediaFrameRenderer {
@@ -101,6 +103,7 @@ impl MediaFrameRenderer {
             very_old_frame: None,
             current_frame_holder: None,
             poster_frame: None,
+            presented: None,
         }
     }
 

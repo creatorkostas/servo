@@ -476,7 +476,16 @@ impl EventTarget {
     }
 
     /// Notify the global about a listener being added for a given event type.
-    fn notify_listener_added(&self, ty: &Atom) {
+    fn notify_listener_added(&self, ty: &Atom, passive: bool) {
+        if !passive &&
+            *ty == *"wheel" &&
+            let Some(window) = self.global().downcast::<Window>()
+        {
+            // Until now, `Paint` did not wait for the page to answer before it scrolled.
+            window
+                .paint_api()
+                .has_blocking_wheel_listener(window.webview_id(), window.pipeline_id());
+        }
         if let Some(interest) = self.interest_for_event_type(ty) {
             self.global().register_interest(interest);
         }
@@ -588,16 +597,17 @@ impl EventTarget {
             },
             None => {
                 if listener.is_some() {
+                    let passive = self.default_passive_value(&ty);
                     entries.push(Rc::new(RefCell::new(EventListenerEntry {
                         phase: ListenerPhase::Bubbling,
                         listener: EventListenerType::Inline(
                             listener.take().expect("Guaranteed above").into(),
                         ),
                         once: false,
-                        passive: self.default_passive_value(&ty),
+                        passive,
                         removed: false,
                     })));
-                    self.notify_listener_added(&ty)
+                    self.notify_listener_added(&ty, passive)
                 }
             },
         }
@@ -983,7 +993,7 @@ impl EventTarget {
                 passive,
                 removed: false,
             })));
-            self.notify_listener_added(&ty);
+            self.notify_listener_added(&ty, passive);
         }
     }
 

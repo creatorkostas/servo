@@ -110,10 +110,8 @@ impl IndexType {
 /// do we walk the DOM, collecting the various elements in order.
 ///
 /// There is one unfortunate penalty we have to pay due to Servo's rooting design: layout that
-/// might match elements by id *does* need elements in order. Before layout or running any
-/// query selectors, we need to resolve all unresolved entries in the map. In the end though,
-/// this is still just a single walk over the DOM. This is *only* run when a map entry becomes
-/// invalid due to to an element sharing an id being added or removed.
+/// might match elements by id *does* need elements in order. Before running any query selectors,
+/// we need to resolve the entries of the ids in them. Laying out a page never asks the map.
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct TreeOrderedIndexMap {
@@ -298,8 +296,25 @@ impl TreeOrderedIndexMap {
         }
     }
 
+    /// Resolve the entries that matching the given selectors may ask for. This should be called
+    /// before any matching that accesses the map.
+    pub(crate) fn resolve_for_selectors(&self, no_gc: &NoGC, scope: &Node, selectors: &str) {
+        // The `id` attribute and names with escapes are rare enough to not look for the name.
+        if selectors.contains('\\') ||
+            (selectors.contains('[') && selectors.to_ascii_lowercase().contains("id"))
+        {
+            return self.resolve_all(no_gc, scope);
+        }
+        for selector in selectors.split('#').skip(1) {
+            let end = selector
+                .find(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .unwrap_or(selector.len());
+            self.get_all(no_gc, scope, &Atom::from(&selector[..end]));
+        }
+    }
+
     /// Resolve all entries in the map, meaning the next access will not need any resolution.
-    /// This should be called before any layout activity that accesses the map.
+    /// This should be called before any selector matching that accesses the map.
     pub(crate) fn resolve_all(&self, no_gc: &NoGC, scope: &Node) {
         if !self.might_need_rebuild_for_layout.take() {
             return;

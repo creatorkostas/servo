@@ -634,6 +634,8 @@ pub(crate) struct Document {
     dirty_canvases: DomRefCell<Vec<Dom<HTMLCanvasElement>>>,
     /// Whether or not animated images need to have their contents updated.
     has_pending_animated_image_update: Cell<bool>,
+    /// Whether an image that a video already shows on the page has new contents.
+    has_new_video_frame: Cell<bool>,
     /// <https://w3c.github.io/slection-api/#dfn-selection>
     selection: MutNullableDom<Selection>,
     /// A timeline for animations which is used for synchronizing animations.
@@ -3460,7 +3462,9 @@ impl Document {
         if self.window().has_unhandled_resize_event() {
             return true;
         }
-        if self.has_pending_animated_image_update.get() || !self.dirty_canvases.borrow().is_empty()
+        if self.has_pending_animated_image_update.get() ||
+            self.has_new_video_frame.get() ||
+            !self.dirty_canvases.borrow().is_empty()
         {
             return true;
         }
@@ -3505,6 +3509,9 @@ impl Document {
         // Step 22: For each doc of docs, update the rendering or user interface of
         // doc and its node navigable to reflect the current state.
         let mut phases = ReflowPhasesRun::empty();
+        if self.has_new_video_frame.take() {
+            phases.insert(ReflowPhasesRun::UpdatedImageData);
+        }
         if self.has_pending_animated_image_update.get() {
             self.animation_manager.update_active_image_animation_frames(
                 &self.window,
@@ -4532,6 +4539,7 @@ impl Document {
             media_controls: DomRefCell::new(HashMap::new()),
             dirty_canvases: DomRefCell::new(Default::default()),
             has_pending_animated_image_update: Cell::new(false),
+            has_new_video_frame: Cell::new(false),
             selection: MutNullableDom::new(None),
             timeline: Dom::from_ref(timeline),
             animation_manager: AnimationManager::new(),
@@ -5425,6 +5433,10 @@ impl Document {
         // Steps 4 through 7 occur inside `send_pending_events().`
         self.animation_manager()
             .send_pending_events(self.window(), cx);
+    }
+
+    pub(crate) fn set_has_new_video_frame(&self) {
+        self.has_new_video_frame.set(true);
     }
 
     pub(crate) fn set_has_pending_animated_image_update(&self) {

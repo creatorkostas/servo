@@ -1696,9 +1696,10 @@ impl Node {
         let document = self.owner_document();
         let document_url = document.url().get_arc();
 
-        // If there are any duplicate ids, their targets may need to be updated in the id map before
-        // layout runs, so that the map can gather their elements in DOM order.
-        document.id_map().resolve_all(no_gc, document.upcast());
+        // Selector matching can not resolve ids that several elements share by itself.
+        document
+            .id_map()
+            .resolve_for_selectors(no_gc, document.upcast(), &selectors.str());
 
         // SAFETY: traced_node is unrooted, but we have a reference to "self" so it won't be freed.
         let traced_node = Dom::from_ref(self);
@@ -1725,9 +1726,10 @@ impl Node {
         let document = self.owner_document();
         let document_url = document.url().get_arc();
 
-        // If there are any duplicate ids, their targets may need to be updated in the id map before
-        // layout runs, so that the map can gather their elements in DOM order.
-        document.id_map().resolve_all(cx.no_gc(), document.upcast());
+        // Selector matching can not resolve ids that several elements share by itself.
+        document
+            .id_map()
+            .resolve_for_selectors(cx.no_gc(), document.upcast(), &selectors.str());
 
         let unrooted_node = UnrootedDom::from_ref(self, cx.no_gc());
         let matching_elements = with_layout_state(|| {

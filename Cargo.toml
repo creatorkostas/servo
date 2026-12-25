@@ -10,7 +10,7 @@ members = [
     "tests/unit/*",
 ]
 default-members = ["ports/servoshell"]
-exclude = [".cargo", "support/crown"]
+exclude = [".cargo", "support/crown", "third_party/mozangle", "third_party/surfman"]
 
 [workspace.package]
 version = "0.9.0"
@@ -308,7 +308,7 @@ xml = "1.1"
 xml5ever = "0.40"
 yuv = { version = "0.8.14", features = ["rayon"] }
 zbus = "5.19"
-zeroize = "1.8"
+zeroize = { version = "1.8", features = ["derive"] }
 
 ############################################################################################
 ## Workspace-local dependencies
@@ -466,6 +466,9 @@ lto = "thin"
 codegen-units = 1
 
 [patch.crates-io]
+# Show frames through DirectComposition on Windows. Changes to them are marked "Servo:".
+mozangle = { path = "third_party/mozangle" }
+surfman = { path = "third_party/surfman" }
 # If you need to temporarily test Servo with a local fork of some upstream
 # crate, add that here. Use the form:
 #

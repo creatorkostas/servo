@@ -72,6 +72,51 @@ fn ranges(ranges: Result<IMFMediaTimeRange>) -> Vec<Range<f64>> {
     joined
 }
 
+/// Whether an engine and a media source agree on this type.
+fn answers_alike(media_type: &str) -> bool {
+    let media_type = media_type.trim_start().to_ascii_lowercase();
+    let is = |container: &str| {
+        media_type
+            .strip_prefix(container)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([';', ' ']))
+    };
+    is("video/webm") ||
+        is("audio/webm") ||
+        ((is("video/mp4") || is("audio/mp4")) &&
+            media_type.contains("codecs") &&
+            !media_type.contains("mp4v"))
+}
+
+#[test]
+fn both_checkers_agree() {
+    let backend = MediaFoundationBackend::init();
+    for media_type in [
+        "video/webm",
+        "video/webm; codecs=\"vp9\"",
+        "video/webm; codecs=\"vp09.02.51.10.01.09.16.09.00\"",
+        "video/webm; codecs=\"vp9,opus\"",
+        "video/webm; codecs=\"avc1.42E01E\"",
+        "audio/webm; codecs=\"opus\"",
+        "video/mp4; codecs=\"avc1.4d401f,mp4a.40.2\"",
+        "video/mp4; codecs=\"av01.0.05M.08\"",
+        "video/mp4; codecs=\"bogus\"",
+        "audio/mp4; codecs=\"ec-3\"",
+    ] {
+        assert!(answers_alike(media_type));
+        let factory: IMFMediaEngineClassFactory =
+            unsafe { CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER) }
+                .unwrap();
+        let callback = GenericCallback::new(|_| {}).unwrap();
+        let source = media_source::Source::new(&factory, callback).unwrap();
+        assert_eq!(
+            backend.can_play_media_source_type(media_type),
+            source.is_type_supported(media_type),
+            "{media_type}"
+        );
+    }
+    assert!(!answers_alike("video/mp4") && !answers_alike("video/mp4; codecs=\"mp4v.20.9\""));
+}
+
 /// What is known about the players of one page.
 #[derive(Default)]
 struct Context {
@@ -93,6 +138,9 @@ impl MediaFoundationBackend {
         self.checkers
             .get_or_init(|| {
                 let factory = &self.factory.as_ref()?.0;
+                // A page that asks usually plays something soon, and creating the device takes
+                // 0.2 seconds.
+                std::thread::spawn(player::warm_up);
                 let callback = GenericCallback::new(|_| {}).ok()?;
                 let source = media_source::Source::new(factory, callback).ok()?;
                 Some((Com(canplay_engine(factory).ok()?), source))
@@ -194,8 +242,17 @@ impl Backend for MediaFoundationBackend {
     }
 
     fn can_play_media_source_type(&self, media_type: &str) -> bool {
-        self.checkers()
-            .is_some_and(|(_, source)| source.is_type_supported(media_type))
+        let Some((engine, source)) = self.checkers() else {
+            return false;
+        };
+        // A media source creates a graphics device each time it is asked about VP9, which takes
+        // up to 0.2 seconds, and YouTube asks dozens of times. The engine gives the same answer
+        // at once for the types here. It says yes to more than a media source plays elsewhere.
+        if answers_alike(media_type) {
+            let answer = unsafe { engine.0.CanPlayType(&BSTR::from(media_type)) };
+            return answer.is_ok_and(|answer| answer == MF_MEDIA_ENGINE_CANPLAY_PROBABLY);
+        }
+        source.is_type_supported(media_type)
     }
 
     fn mute(&self, id: &ClientContextId, muted: bool) {

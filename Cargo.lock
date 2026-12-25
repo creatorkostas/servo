@@ -5335,8 +5335,6 @@ dependencies = [
 [[package]]
 name = "mozangle"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5892d91814b6681a2406067efec53abe9ba4fe8748dcd99e4f5a96a99a05ac0"
 dependencies = [
  "bindgen",
  "cc",
@@ -9531,6 +9529,7 @@ dependencies = [
  "selectors",
  "serde",
  "serde_json",
+ "servo-allocator",
  "servo-background-hang-monitor-api",
  "servo-base",
  "servo-bluetooth-traits",
@@ -10642,8 +10641,6 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "surfman"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fe194717def845ecb64e7aeda3e2108c4b3b1584a01aa6e545e702cedca2a00"
 dependencies = [
  "bitflags 2.13.2",
  "cfg_aliases",
@@ -12194,6 +12191,7 @@ checksum = "674538885dba825ee1ddda72ade941fef81364cb843bbb0452fe7d134068ed89"
 dependencies = [
  "bitflags 2.13.2",
  "lazy_static",
+ "serde",
 ]
 
 [[package]]

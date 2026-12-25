@@ -1446,9 +1446,9 @@ impl BoxFragment {
     /// Update the current display list after only the transform and opacity of this fragment changed.
     /// Returns false if a new display list is necessary, for instance because the fragment starts or
     /// stops being visible, or because this is its first change. In that case its next changes can be
-    /// made this way. What changes without a running animation always needs a new display list, but
-    /// restyling also gives new styles to elements that did not change, like the one of an animated
-    /// `::before`.
+    /// made this way. Transforms that change without a running animation always need a new display
+    /// list, but restyling also gives new styles to elements that did not change, like the one of an
+    /// animated `::before`.
     pub(crate) fn update_animated_values(
         &self,
         old_style: &ComputedValues,
@@ -1468,7 +1468,9 @@ impl BoxFragment {
         if !transform_changed && !opacity_changed {
             return true;
         }
-        if !has_running_animation {
+        // Transforms without an animation are aligned to the pixels in a new display list. For opacity
+        // that does not matter, and scripts change it frame by frame too.
+        if transform_changed && !has_running_animation {
             return false;
         }
 

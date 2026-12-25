@@ -2869,13 +2869,20 @@ impl HTMLMediaElement {
             return;
         }
 
-        if let Some(frame) = self.video_renderer.lock().unwrap().current_frame() {
+        let (frame, presented) = {
+            let renderer = self.video_renderer.lock().unwrap();
+            (renderer.current_frame(), renderer.presented)
+        };
+        if let Some(frame) = frame {
             if video_element.set_natural_dimensions(
                 no_gc,
                 Some(frame.width as u32),
                 Some(frame.height as u32),
             ) {
                 self.queue_media_element_task_to_fire_event(atom!("resize"));
+            } else if presented == Some(frame.image_key) {
+                // The page already shows this image, whose contents are new.
+                self.owner_document().set_has_new_video_frame();
             } else {
                 // If the natural dimensions have not been changed, the node should be marked as
                 // damaged to force a repaint with the new frame contents.
@@ -3129,18 +3136,18 @@ impl HTMLMediaElement {
     /// Gets the current frame of the video element to present, if any.
     /// <https://html.spec.whatwg.org/multipage/#the-video-element:the-video-element-7>
     pub(crate) fn get_current_frame_to_present(&self) -> Option<MediaFrame> {
-        let (current_frame, poster_frame) = {
-            let renderer = self.video_renderer.lock().unwrap();
-            (renderer.current_frame(), renderer.poster_frame())
-        };
+        let mut renderer = self.video_renderer.lock().unwrap();
+        let (current_frame, poster_frame) = (renderer.current_frame(), renderer.poster_frame());
 
         // If the show poster flag is set (or there is no current video frame to
         // present) AND there is a poster frame, present that.
-        if (self.show_poster.get() || current_frame.is_none()) && poster_frame.is_some() {
-            return poster_frame;
-        }
-
-        current_frame
+        let frame = if self.show_poster.get() || current_frame.is_none() {
+            poster_frame.or(current_frame)
+        } else {
+            current_frame
+        };
+        renderer.presented = frame.map(|frame| frame.image_key);
+        frame
     }
 
     pub(crate) fn show_poster(&self) -> bool {

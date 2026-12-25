@@ -637,14 +637,27 @@ impl IntersectionObserver {
         // Step 8
         // > Let intersectionRect be the result of running the compute the intersection algorithm on
         // > target and observer’s intersection root.
-        let maybe_intersection_rect = compute_the_intersection(
-            cx,
-            target,
-            &root_intersection,
-            root_bounds,
-            target_rect,
-            &self.scroll_margin.borrow(),
-        );
+        //
+        // Clips only make the rectangle smaller, so without `<iframe>`s in between, a target
+        // outside of the root needs no look at its ancestors. Most targets are.
+        let root_document = match &root_intersection {
+            ElementOrDocument::Element(element) => element.owner_document(),
+            ElementOrDocument::Document(document) => document.clone(),
+        };
+        let is_outside_of_root = root_document == target.owner_document() &&
+            intersect_rectangle(&target_rect, &root_bounds).is_none();
+        let maybe_intersection_rect = if is_outside_of_root {
+            None
+        } else {
+            compute_the_intersection(
+                cx,
+                target,
+                &root_intersection,
+                root_bounds,
+                target_rect,
+                &self.scroll_margin.borrow(),
+            )
+        };
         let intersection_rect = maybe_intersection_rect.unwrap_or_default();
 
         // Step 9

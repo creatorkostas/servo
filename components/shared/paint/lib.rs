@@ -91,6 +91,8 @@ pub enum PaintMessage {
     SetFrameTreeForWebView(WebViewId, SendableFrameTree),
     /// Set whether to use less resources by stopping animations.
     SetThrottled(WebViewId, PipelineId, bool),
+    /// The page of this pipeline can now prevent mouse wheels from scrolling, so ask it first.
+    HasBlockingWheelListener(WebViewId, PipelineId),
     /// WebRender has produced a new frame. This message informs `Paint` that
     /// the frame is ready. It contains a bool to indicate if it needs to composite, the
     /// `DocumentId` of the new frame and the `PainterId` of the associated painter.
@@ -302,6 +304,16 @@ impl CrossProcessPaintApi {
             scroll_id,
         )) {
             warn!("Error scrolling node: {error}");
+        }
+    }
+
+    /// See [`PaintMessage::HasBlockingWheelListener`].
+    pub fn has_blocking_wheel_listener(&self, webview_id: WebViewId, pipeline_id: PipelineId) {
+        if let Err(error) = self
+            .0
+            .send(PaintMessage::HasBlockingWheelListener(webview_id, pipeline_id))
+        {
+            warn!("Error telling of a wheel listener: {error}");
         }
     }
 

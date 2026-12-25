@@ -202,15 +202,13 @@ impl CustomElementRegistry {
         // with name equal to is and local name equal to localName, then return
         // that item.
         // Step 5. Return null.
-        registry
-            .definitions
-            .borrow()
-            .0
-            .values()
-            .find(|definition| {
-                definition.local_name == *local_name &&
-                    (definition.name == *local_name || Some(&definition.name) == is)
-            })
+        // The definitions are stored by name. This runs for every element that is created.
+        let definitions = registry.definitions.borrow();
+        [Some(local_name), is]
+            .into_iter()
+            .flatten()
+            .filter_map(|name| definitions.get(name))
+            .find(|definition| definition.local_name == *local_name)
             .cloned()
     }
 

@@ -34,6 +34,7 @@ mod web_content_animation;
 #[cfg(feature = "webgl")]
 mod webrender_external_images;
 mod webview_renderer;
+mod wheel;
 
 /// Data used to initialize the `Paint` subsystem.
 pub struct InitialPaintState {

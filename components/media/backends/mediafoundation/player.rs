@@ -99,6 +99,11 @@ impl Graphics {
     }
 }
 
+/// Creates the shared device if there is none yet.
+pub(crate) fn warm_up() {
+    let _ = Graphics::get();
+}
+
 enum Message {
     Event(MF_MEDIA_ENGINE_EVENT),
     /// Something the thread looks at before it waits has changed.

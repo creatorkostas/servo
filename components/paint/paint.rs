@@ -446,6 +446,13 @@ impl Paint {
                     painter.set_throttled(webview_id, pipeline_id, throttled);
                 }
             },
+            PaintMessage::HasBlockingWheelListener(webview_id, pipeline_id) => {
+                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) &&
+                    let Some(webview) = painter.webview_renderer_mut(webview_id)
+                {
+                    webview.set_has_blocking_wheel_listener(pipeline_id);
+                }
+            },
             PaintMessage::PipelineExited(webview_id, pipeline_id, pipeline_exit_source) => {
                 if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
                     painter.notify_pipeline_exited(webview_id, pipeline_id, pipeline_exit_source);
