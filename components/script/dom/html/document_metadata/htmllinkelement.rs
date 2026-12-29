@@ -8,7 +8,6 @@ use std::default::Default;
 use std::rc::Rc;
 use std::str::FromStr;
 
-use bytes::BytesMut;
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
@@ -723,7 +722,6 @@ impl HTMLLinkElement {
             url,
             link: Some(Trusted::new(self)),
             type_: LinkFetchContextType::Prefetch,
-            response_body: BytesMut::new(),
         };
 
         document.fetch_background(request, fetch_context);

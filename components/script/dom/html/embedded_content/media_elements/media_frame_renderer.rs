@@ -80,6 +80,9 @@ pub(crate) struct MediaFrameRenderer {
     old_frame: Option<ImageKey>,
     very_old_frame: Option<ImageKey>,
     current_frame_holder: Option<FrameHolder>,
+    #[cfg(windows)]
+    #[ignore_malloc_size_of = "GPU surfaces are owned by the media backend"]
+    video_slots: Vec<(ImageKey, media::d3d::VideoSlot)>,
     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
     poster_frame: Option<MediaFrame>,
     /// The image that layout put on the page last.
@@ -102,6 +105,8 @@ impl MediaFrameRenderer {
             old_frame: None,
             very_old_frame: None,
             current_frame_holder: None,
+            #[cfg(windows)]
+            video_slots: Vec::new(),
             poster_frame: None,
             presented: None,
         }
@@ -185,6 +190,8 @@ impl MediaFrameRenderer {
         }
 
         self.current_frame_holder = None;
+        #[cfg(windows)]
+        self.video_slots.clear();
 
         let mut updates = smallvec::smallvec![];
 
@@ -194,6 +201,8 @@ impl MediaFrameRenderer {
 
         if let Some(old_image_key) = self.old_frame.take() {
             updates.push(ImageUpdate::DeleteImage(old_image_key));
+            #[cfg(windows)]
+            self.video_slots.retain(|(key, _)| *key != old_image_key);
         }
 
         if let Some(very_old_image_key) = self.very_old_frame.take() {
@@ -231,141 +240,89 @@ impl VideoFrameRenderer for MediaFrameRenderer {
             return;
         }
 
-        let mut updates = smallvec::smallvec![];
-
-        if let Some(old_image_key) =
-            std::mem::replace(&mut self.very_old_frame, self.old_frame.take())
-        {
-            updates.push(ImageUpdate::DeleteImage(old_image_key));
-        }
-
-        let descriptor = ImageDescriptor::new(
-            frame.get_width(),
-            frame.get_height(),
-            ImageFormat::BGRA8,
-            ImageDescriptorFlags::empty(),
-        );
-
-        match &mut self.current_frame {
-            Some(current_frame)
-                if current_frame.width == frame.get_width() &&
-                    current_frame.height == frame.get_height() =>
+        let width = frame.get_width();
+        let height = frame.get_height();
+        let reuse = self.current_frame.filter(|current| {
+            #[cfg(windows)]
+            if self.video_slots.iter().any(|(key, _)| *key == current.image_key) !=
+                frame.shared_texture().is_some()
             {
-                if !frame.is_gl_texture() {
-                    updates.push(ImageUpdate::UpdateImage(
-                        current_frame.image_key,
-                        descriptor,
-                        SerializableImageData::Raw(GenericSharedMemory::from_arc_vec(
-                            frame.get_data(),
-                        )),
-                        None,
-                    ));
-                }
-
-                self.current_frame_holder
-                    .get_or_insert_with(|| FrameHolder::new(frame.clone()))
-                    .set(frame);
-
-                if let Some(old_image_key) = self.old_frame.take() {
-                    updates.push(ImageUpdate::DeleteImage(old_image_key));
-                }
-            },
-            Some(current_frame) => {
-                self.old_frame = Some(current_frame.image_key);
-
-                let Some(new_image_key) =
-                    self.paint_api.generate_image_key_blocking(self.webview_id)
-                else {
-                    return;
-                };
-
-                /* update current_frame */
-                current_frame.image_key = new_image_key;
-                current_frame.width = frame.get_width();
-                current_frame.height = frame.get_height();
-
-                // FIXME: This code is duplicated below this branch
-                let image_data = self
-                    .glplayer_id
-                    .read()
-                    .unwrap()
-                    .filter(|_| frame.is_gl_texture())
-                    .map(|glplayer_id| {
-                        let texture_target = if frame.is_external_oes() {
-                            ImageBufferKind::TextureExternal
-                        } else {
-                            ImageBufferKind::Texture2D
-                        };
-
-                        SerializableImageData::External(ExternalImageData {
-                            id: ExternalImageId(glplayer_id),
-                            channel_index: 0,
-                            image_type: ExternalImageType::TextureHandle(texture_target),
-                            normalized_uvs: false,
-                        })
-                    })
-                    .unwrap_or_else(|| {
-                        SerializableImageData::Raw(GenericSharedMemory::from_arc_vec(
-                            frame.get_data(),
-                        ))
-                    });
-
-                self.current_frame_holder
-                    .get_or_insert_with(|| FrameHolder::new(frame.clone()))
-                    .set(frame);
-
-                updates.push(ImageUpdate::AddImage(
-                    new_image_key,
-                    descriptor,
-                    image_data,
-                    false,
-                ));
-            },
-            None => {
-                let Some(image_key) = self.paint_api.generate_image_key_blocking(self.webview_id)
-                else {
-                    return;
-                };
-
-                self.current_frame = Some(MediaFrame {
-                    image_key,
-                    width: frame.get_width(),
-                    height: frame.get_height(),
-                });
-
-                let image_data = self
-                    .glplayer_id
-                    .read()
-                    .unwrap()
-                    .filter(|_| frame.is_gl_texture())
-                    .map(|glplayer_id| {
-                        let texture_target = if frame.is_external_oes() {
-                            ImageBufferKind::TextureExternal
-                        } else {
-                            ImageBufferKind::Texture2D
-                        };
-
-                        SerializableImageData::External(ExternalImageData {
-                            id: ExternalImageId(glplayer_id),
-                            channel_index: 0,
-                            image_type: ExternalImageType::TextureHandle(texture_target),
-                            normalized_uvs: false,
-                        })
-                    })
-                    .unwrap_or_else(|| {
-                        SerializableImageData::Raw(GenericSharedMemory::from_arc_vec(
-                            frame.get_data(),
-                        ))
-                    });
-
-                self.current_frame_holder = Some(FrameHolder::new(frame));
-
-                updates.push(ImageUpdate::AddImage(
-                    image_key, descriptor, image_data, false,
-                ));
-            },
+                return false;
+            }
+            current.width == width && current.height == height
+        });
+        let key = if let Some(current) = reuse {
+            current.image_key
+        } else {
+            let Some(key) = self.paint_api.generate_image_key_blocking(self.webview_id) else {
+                return;
+            };
+            key
+        };
+        let mut updates = smallvec::smallvec![];
+        if let Some(old) = self.very_old_frame.take() {
+            updates.push(ImageUpdate::DeleteImage(old));
         }
-        self.paint_api
-            .update_images(self.webview_id.into(), updates);
+        if reuse.is_some() {
+            if let Some(old) = self.old_frame.take() {
+                updates.push(ImageUpdate::DeleteImage(old));
+            }
+        } else {
+            self.very_old_frame = self.old_frame.take();
+            self.old_frame = self.current_frame.map(|current| current.image_key);
+            self.current_frame = Some(MediaFrame { image_key: key, width, height });
+        }
+        #[cfg(windows)]
+        self.video_slots.retain(|(id, _)| {
+            *id == key || Some(*id) == self.old_frame || Some(*id) == self.very_old_frame
+        });
+
+        if reuse.is_none() || !frame.is_gl_texture() {
+            let descriptor = ImageDescriptor::new(
+                width, height, ImageFormat::BGRA8, ImageDescriptorFlags::empty(),
+            );
+            let data = self.frame_data(key, &frame);
+            updates.push(if reuse.is_some() {
+                ImageUpdate::UpdateImage(key, descriptor, data, None)
+            } else {
+                ImageUpdate::AddImage(key, descriptor, data, false)
+            });
+        }
+        self.current_frame_holder
+            .get_or_insert_with(|| FrameHolder::new(frame.clone()))
+            .set(frame);
+        self.paint_api.update_images(self.webview_id.into(), updates);
+    }
+}
+
+impl MediaFrameRenderer {
+    fn frame_data(&mut self, _key: ImageKey, frame: &VideoFrame) -> SerializableImageData {
+        #[cfg(windows)]
+        if frame.shared_texture().is_some() {
+            let slot = match self.video_slots.iter().find(|(key, _)| *key == _key) {
+                Some((_, slot)) => slot,
+                None => {
+                    self.video_slots.push((_key, media::d3d::VideoSlot::new()));
+                    &self.video_slots.last().unwrap().1
+                },
+            };
+            return slot.publish(frame.clone());
+        }
+        if frame.is_gl_texture() &&
+            let Some(id) = *self.glplayer_id.read().unwrap()
+        {
+            let kind = if frame.is_external_oes() {
+                ImageBufferKind::TextureExternal
+            } else {
+                ImageBufferKind::Texture2D
+            };
+            return SerializableImageData::External(ExternalImageData {
+                id: ExternalImageId(id),
+                channel_index: 0,
+                image_type: ExternalImageType::TextureHandle(kind),
+                normalized_uvs: false,
+            });
+        }
+        SerializableImageData::Raw(GenericSharedMemory::from_arc_vec(frame.get_data()))
     }
 }

@@ -115,31 +115,36 @@ impl DiskCache {
     /// Reads the responses for `key`, if there are any.
     #[servo_tracing::instrument(skip(self))]
     pub(crate) fn get(&self, key: &CacheKey) -> Option<CacheEntry> {
-        let bytes: Vec<u8> = self
+        // Decode while the SQLite row is alive, avoiding a second owned
+        // copy of the serialized response on each disk hit.
+        let resources: Vec<CachedResource> = self
             .reader
             .lock()
             .prepare_cached("SELECT data FROM disk_cache WHERE key = ?1")
             .and_then(|mut statement| {
                 statement
-                    .query_row(params![key.as_ref()], |row| row.get(0))
+                    .query_row(params![key.as_ref()], |row| {
+                        Ok(postcard::from_bytes(row.get_ref(0)?.as_blob()?))
+                    })
                     .optional()
             })
             .inspect_err(|error| error!("Could not read from the disk cache: {error}"))
-            .ok()??;
-        let resources: Vec<CachedResource> = postcard::from_bytes(&bytes)
+            .ok()??
             .inspect_err(|error| error!("Could not deserialize cached resource: {error}"))
             .ok()?;
         Some(Arc::new(TokioRwLock::new(resources)))
     }
 
     /// Writes the complete responses of a [`CacheEntry`].
-    pub(crate) async fn store(self: &Arc<Self>, key: CacheKey, entry: CacheEntry) {
+    pub(crate) async fn store(self: &Arc<Self>, key: CacheKey, entry: CacheEntry) -> bool {
         let _turn = self.turn.lock().await;
         let this = self.clone();
-        let _ = tokio::task::spawn_blocking(move || this.store_blocking(key, entry)).await;
+        tokio::task::spawn_blocking(move || this.store_blocking(key, entry))
+            .await
+            .unwrap_or(false)
     }
 
-    fn store_blocking(&self, key: CacheKey, entry: CacheEntry) {
+    fn store_blocking(&self, key: CacheKey, entry: CacheEntry) -> bool {
         let data = {
             let resources = entry.blocking_read();
             let complete: Vec<&CachedResource> = resources
@@ -147,20 +152,20 @@ impl DiskCache {
                 .filter(|resource| resource.is_complete())
                 .collect();
             if complete.is_empty() {
-                return;
+                return false;
             }
             match postcard::to_stdvec(&complete) {
                 Ok(data) => data,
                 Err(error) => {
                     error!("Could not serialize cached resource: {error}");
-                    return;
+                    return false;
                 },
             }
         };
         // One large file should not push out everything else.
         if data.len() > self.max_size / 8 {
             self.remove(&key);
-            return;
+            return false;
         }
         let stored_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -182,7 +187,7 @@ impl DiskCache {
             });
         if let Err(error) = result {
             error!("Could not write to the disk cache: {error}");
-            return;
+            return false;
         }
         // Look at the size of the whole cache only now and then, starting with the first write.
         let tenth = self.max_size / 10;
@@ -195,6 +200,7 @@ impl DiskCache {
                 Some(0)
             },
         };
+        true
     }
 
     /// Removes the responses for `key`.

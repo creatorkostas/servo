@@ -67,7 +67,10 @@ impl EventLoop {
             constellation.public_resource_threads.clone()
         };
         let storage_threads = if is_private {
-            constellation.private_storage_threads.clone()
+            constellation
+                .private_storage_threads
+                .get()
+                .expect("Creating a private event loop after storage shutdown")
         } else {
             constellation.public_storage_threads.clone()
         };

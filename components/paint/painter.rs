@@ -49,7 +49,7 @@ use webrender_api::units::{
     LayoutVector2D, WorldPoint,
 };
 use webrender_api::{
-    self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
+    self, ApiHitTester, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
     DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalScrollId, FontInstanceFlags,
     FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation,
     ImageData, ImageKey, NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding,
@@ -105,6 +105,10 @@ pub(crate) struct Painter {
 
     /// The active webrender document.
     pub(crate) webrender_document: DocumentId,
+
+    /// WebRender replaces this tester's snapshot as the scene changes.
+    /// Input and cursor updates can query it without waiting for the render backend.
+    hit_tester: Arc<dyn ApiHitTester>,
 
     /// The webrender renderer.
     pub(crate) webrender_renderer: Option<webrender::Renderer>,
@@ -186,6 +190,8 @@ impl Painter {
         );
 
         WindowGLContext::initialize_image_handler(&mut external_image_handlers);
+        #[cfg(windows)]
+        media::d3d::install(&mut external_image_handlers, webrender_gl.clone());
 
         let embedder_to_constellation_sender = paint.embedder_to_constellation_sender.clone();
         let timer_refresh_driver = LazyCell::default();
@@ -242,6 +248,21 @@ impl Painter {
                 // issue in the emulator's OpenGL emulation layer.
                 // See: https://github.com/servo/servo/issues/31726
                 use_optimized_shaders: true,
+                // Allocate atlases in smaller steps on Windows. The cache can
+                // grow with the page without a 16 MiB minimum per color atlas.
+                #[cfg(windows)]
+                texture_cache_config: webrender::TextureCacheConfig {
+                    color8_linear_texture_size: 1024,
+                    color8_glyph_texture_size: 1024,
+                    alpha8_glyph_texture_size: 1024,
+                    ..webrender::TextureCacheConfig::DEFAULT
+                },
+                // Limit unused space around cached layers and temporary render targets.
+                // Tile dimensions are in device pixels and do not affect raster scale.
+                #[cfg(windows)]
+                picture_tile_size: Some(webrender_api::units::DeviceIntSize::new(512, 256)),
+                #[cfg(windows)]
+                max_shared_surface_size: 1024,
                 resource_override_path: opts::get().shaders_path.clone(),
                 debug_flags: webrender::DebugFlags::empty(),
                 precache_flags: if pref!(gfx_precache_shaders) {
@@ -275,6 +296,7 @@ impl Painter {
         let webrender_api = webrender_api_sender.create_api_by_client(painter_id.into());
         let webrender_document = webrender_api.add_document(rendering_context.size2d().to_i32());
 
+        let hit_tester = webrender_api.request_hit_tester(webrender_document);
         let gl_renderer = webrender_gl.get_string(gleam::gl::RENDERER);
         let gl_version = webrender_gl.get_string(gleam::gl::VERSION);
         info!("Running on {gl_renderer} with OpenGL version {gl_version}");
@@ -292,6 +314,7 @@ impl Painter {
             webrender_renderer: Some(webrender_renderer),
             webrender_api,
             webrender_document,
+            hit_tester: hit_tester.resolve(),
             webrender_gl,
             last_mouse_move_position: None,
             frame_delayer: Default::default(),
@@ -321,7 +344,7 @@ impl Painter {
             .values_mut()
             .filter_map(|webview_renderer| {
                 let (zoom, scroll_result) = webview_renderer
-                    .process_pending_scroll_and_pinch_zoom_events(&self.webrender_api);
+                    .process_pending_scroll_and_pinch_zoom_events();
                 need_zoom = need_zoom || (zoom == PinchZoomResult::DidPinchZoom);
                 scroll_result
             })
@@ -617,14 +640,13 @@ impl Painter {
         self.pending_frames.set(self.pending_frames.get() + 1);
     }
 
-    pub(crate) fn hit_test_at_point_with_api_and_document(
-        webrender_api: &RenderApi,
-        webrender_document: DocumentId,
+    pub(crate) fn hit_test_at_point(
+        hit_tester: &dyn ApiHitTester,
         point: DevicePoint,
     ) -> Vec<PaintHitTestResult> {
         // DevicePoint and WorldPoint are the same for us.
         let world_point = WorldPoint::from_untyped(point.to_untyped());
-        let results = webrender_api.hit_test(webrender_document, world_point);
+        let results = hit_tester.hit_test(world_point);
 
         results
             .items
@@ -642,7 +664,7 @@ impl Painter {
     }
 
     pub(crate) fn send_transaction(&mut self, transaction: Transaction) {
-        let _ = self.rendering_context.make_current();
+        // Enqueueing work on WebRender's channels does not touch GL.
         self.webrender_api
             .send_transaction(self.webrender_document, transaction);
     }
@@ -1383,7 +1405,7 @@ impl Painter {
                 viewport_details,
                 self.embedder_to_constellation_sender.clone(),
                 self.refresh_driver.clone(),
-                self.webrender_document,
+                self.hit_tester.clone(),
                 property_binding_key,
             ));
     }
@@ -1534,7 +1556,7 @@ impl Painter {
                     _ => {},
                 }
 
-                webview_renderer.notify_input_event(&self.webrender_api, &self.needs_repaint, event)
+                webview_renderer.notify_input_event(&self.needs_repaint, event)
             })
     }
 
@@ -1613,18 +1635,14 @@ impl Painter {
             return;
         };
 
-        let Some(hit_test_result) = Self::hit_test_at_point_with_api_and_document(
-            &self.webrender_api,
-            self.webrender_document,
-            last_mouse_move_position,
-        )
-        .first()
-        .cloned() else {
+        let point = WorldPoint::from_untyped(last_mouse_move_position.to_untyped());
+        let results = self.hit_tester.hit_test(point);
+        let Some(hit) = results.items.first() else {
             return;
         };
 
         if let Err(error) = self.embedder_to_constellation_sender.send(
-            EmbedderToConstellationMessage::RefreshCursor(hit_test_result.pipeline_id),
+            EmbedderToConstellationMessage::RefreshCursor(hit.pipeline.into()),
         ) {
             warn!("Sending event to constellation failed ({:?}).", error);
         }

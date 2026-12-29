@@ -26,6 +26,7 @@ use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{IDXGIKeyedMutex, IDXGIResource};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{BSTR, Error, Interface, Result, implement};
 
@@ -38,8 +39,20 @@ type PlayerResult<T> = std::result::Result<T, PlayerError>;
 /// The largest width or height of a frame. Direct3D and the decoders stop near it too.
 const LARGEST_SIDE: u32 = 8192;
 /// Frames that may wait to be painted. A page that paints slower drops frames.
-const FRAMES_IN_FLIGHT: usize = 6;
+const FRAMES_IN_FLIGHT: usize = 4;
 const POSITION_INTERVAL: Duration = Duration::from_millis(100);
+
+fn video_trace(message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    if let Some(path) = std::env::var_os("SEARCHIT_VIDEO_TRACE")
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let _ = writeln!(file, "{message}");
+    }
+}
 
 /// The Direct3D device that decodes and copies video, shared by all players.
 #[derive(Clone)]
@@ -204,8 +217,9 @@ impl Shared {
     }
 
     pub(crate) fn set_visible(&self, visible: bool) {
-        self.visible.store(visible, Ordering::Relaxed);
-        self.want_frame();
+        if self.visible.swap(visible, Ordering::Relaxed) != visible {
+            self.want_frame();
+        }
     }
 
     fn want_frame(&self) {
@@ -232,6 +246,130 @@ impl MallocSizeOf for Frame {
     }
 }
 
+/// The legacy shared handle is borrowed from the texture, not a closable NT handle.
+/// A frame is never recycled while the compositor or canvas holds a reference.
+struct SharedFrame {
+    graphics: Graphics,
+    texture: Com<ID3D11Texture2D>,
+    mutex: Com<IDXGIKeyedMutex>,
+    handle: usize,
+    width: u32,
+    height: u32,
+}
+
+impl MallocSizeOf for SharedFrame {
+    fn size_of(&self, _: &mut MallocSizeOfOps) -> usize {
+        0
+    }
+}
+
+impl SharedFrame {
+    fn new(graphics: &Graphics, width: u32, height: u32) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        unsafe {
+            graphics
+                .device
+                .0
+                .CreateTexture2D(&desc, None, Some(&mut texture))?
+        };
+        let texture = texture.ok_or(Error::from(E_POINTER))?;
+        let handle = unsafe { texture.cast::<IDXGIResource>()?.GetSharedHandle()? };
+        Ok(Self {
+            graphics: graphics.clone(),
+            mutex: Com(texture.cast()?),
+            texture: Com(texture),
+            handle: handle.0 as usize,
+            width,
+            height,
+        })
+    }
+
+    fn with_lock<T>(&self, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        let mutex = &self.mutex.0;
+        // WAIT_TIMEOUT and WAIT_ABANDONED are positive HRESULTs, not success.
+        let status = unsafe { (Interface::vtable(mutex).AcquireSync)(mutex.as_raw(), 0, 40) };
+        if status != S_OK {
+            return Err(Error::from(MF_E_NOT_AVAILABLE));
+        }
+        let result = action();
+        unsafe { mutex.ReleaseSync(0)? };
+        result
+    }
+
+    fn download(&self) -> Result<Vec<u8>> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        let mut staging = None;
+        let context = &self.graphics.context.0;
+        unsafe {
+            self.texture.0.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.MiscFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            self.graphics
+                .device
+                .0
+                .CreateTexture2D(&desc, None, Some(&mut staging))?;
+        }
+        let staging = staging.ok_or(Error::from(E_POINTER))?;
+        self.with_lock(|| {
+            unsafe { context.CopyResource(&staging, &self.texture.0) };
+            Ok(())
+        })?;
+        let mut pixels = Vec::with_capacity(self.width as usize * self.height as usize * 4);
+        copy_pixels(context, &staging, self.width, self.height, &mut pixels)?;
+        Ok(pixels)
+    }
+}
+
+impl Buffer for SharedFrame {
+    fn to_vec(&self) -> Option<VideoFrameData> {
+        Some(VideoFrameData::Direct3D(self.handle))
+    }
+    fn readback(&self) -> Option<Vec<u8>> {
+        self.download().ok()
+    }
+}
+
+fn copy_pixels(
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    pixels: &mut Vec<u8>,
+) -> Result<()> {
+    let row = width as usize * 4;
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe {
+        context.Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let packed = mapped.RowPitch as usize == row;
+        for line in 0..if packed { 1 } else { height as usize } {
+            // SAFETY: Direct3D maps height rows, each at least row bytes wide.
+            pixels.extend_from_slice(std::slice::from_raw_parts(
+                (mapped.pData as *const u8).add(line * mapped.RowPitch as usize),
+                if packed { row * height as usize } else { row },
+            ));
+        }
+        context.Unmap(texture, 0);
+    }
+    Ok(())
+}
+
 struct Textures {
     width: u32,
     height: u32,
@@ -241,13 +379,26 @@ struct Textures {
 }
 
 struct Video {
+    surfaces: Vec<Arc<SharedFrame>>,
+    sharing_failed: bool,
     graphics: Graphics,
     renderer: Arc<Mutex<dyn VideoFrameRenderer>>,
     textures: Option<Textures>,
-    in_flight: Vec<Weak<Vec<u8>>>,
+    in_flight: Vec<Arc<Vec<u8>>>,
+    frames_with_spare: u8,
 }
 
 impl Video {
+    // The compositor owns its own reference to the current frame. Dropping
+    // unused pool entries leaves that frame available for painting and seeks.
+    fn trim_buffers(&mut self) {
+        self.surfaces.clear();
+        self.textures = None;
+        self.frames_with_spare = 0;
+        self.in_flight
+            .retain(|pixels| Arc::strong_count(pixels) > 1);
+    }
+
     fn textures(&mut self, width: u32, height: u32) -> Result<&Textures> {
         if self
             .textures
@@ -301,7 +452,52 @@ impl Video {
     /// Copies the engine's current frame out of it.
     fn frame(&mut self, engine: &IMFMediaEngine) -> Result<Option<VideoFrame>> {
         let (width, height) = display_size(engine)?;
+        if !self.sharing_failed && servo_media_player::video::DIRECT3D_VIDEO.load(Ordering::Acquire)
+        {
+            match self.gpu_frame(engine, width, height) {
+                Ok(frame) => return Ok(frame),
+                Err(error) => {
+                    warn!("Shared video surface unavailable: {error}");
+                    video_trace(format_args!("shared surface failed {error}"));
+                    self.sharing_failed = true;
+                },
+            }
+        }
+        if !self.surfaces.is_empty() || self.textures.is_none() {
+            video_trace(format_args!("CPU frame copy"));
+        }
+        self.surfaces.clear();
         let context = self.graphics.context.clone();
+        // Recycle only pixels that the renderer and compositor have both released.
+        let row = width as usize * 4;
+        let size = row * height as usize;
+        // A resolution change can otherwise leave free, oversized frames in
+        // the pool for the remainder of an adaptive stream.
+        self.in_flight
+            .retain(|p| p.capacity() == size || Arc::strong_count(p) > 1);
+        let mut pixels = self
+            .in_flight
+            .iter()
+            .position(|p| Arc::strong_count(p) == 1)
+            .and_then(|i| Arc::try_unwrap(self.in_flight.swap_remove(i)).ok())
+            .unwrap_or_else(|| Vec::with_capacity(size));
+        // A transient backlog can grow the pool by several full-resolution
+        // frames. Only retire an extra buffer after two seconds at 60 fps
+        // without needing it. Keep recycling the one selected for this frame.
+        if let Some(spare) = self
+            .in_flight
+            .iter()
+            .position(|p| Arc::strong_count(p) == 1)
+        {
+            self.frames_with_spare += 1;
+            if self.frames_with_spare >= 120 {
+                self.in_flight.swap_remove(spare);
+                self.frames_with_spare = 0;
+            }
+        } else {
+            self.frames_with_spare = 0;
+        }
+        pixels.clear();
         let textures = self.textures(width, height)?;
         let area = RECT {
             left: 0,
@@ -309,26 +505,13 @@ impl Video {
             right: width as i32,
             bottom: height as i32,
         };
-        let row = width as usize * 4;
-        let mut pixels = Vec::with_capacity(row * height as usize);
         unsafe {
             engine.TransferVideoFrame(&textures.target, None, &area, None)?;
             context.0.CopyResource(&textures.readable, &textures.target);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            context
-                .0
-                .Map(&textures.readable, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            for line in 0..height as usize {
-                // SAFETY: Direct3D maps `height` rows of `RowPitch` bytes, each at least `row`.
-                pixels.extend_from_slice(std::slice::from_raw_parts(
-                    (mapped.pData as *const u8).add(line * mapped.RowPitch as usize),
-                    row,
-                ));
-            }
-            context.0.Unmap(&textures.readable, 0);
         }
+        copy_pixels(&context.0, &textures.readable, width, height, &mut pixels)?;
         let pixels = Arc::new(pixels);
-        self.in_flight.push(Arc::downgrade(&pixels));
+        self.in_flight.push(pixels.clone());
         Ok(VideoFrame::new(
             width as i32,
             height as i32,
@@ -336,9 +519,42 @@ impl Video {
         ))
     }
 
-    fn is_behind(&mut self) -> bool {
-        self.in_flight.retain(|frame| frame.strong_count() > 0);
+    fn gpu_frame(
+        &mut self,
+        engine: &IMFMediaEngine,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<VideoFrame>> {
+        self.surfaces
+            .retain(|f| f.width == width && f.height == height);
+        let surface = match self.surfaces.iter().find(|f| Arc::strong_count(f) == 1) {
+            Some(surface) => surface.clone(),
+            None if self.surfaces.len() >= FRAMES_IN_FLIGHT => return Ok(None),
+            None => {
+                let surface = Arc::new(SharedFrame::new(&self.graphics, width, height)?);
+                video_trace(format_args!("D3D11 surface {width}x{height}"));
+                self.surfaces.push(surface.clone());
+                surface
+            },
+        };
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
+        surface.with_lock(|| unsafe {
+            engine.TransferVideoFrame(&surface.texture.0, None, &area, None)
+        })?;
+        Ok(VideoFrame::new(width as i32, height as i32, surface))
+    }
+
+    fn is_behind(&self) -> bool {
         self.in_flight.len() >= FRAMES_IN_FLIGHT
+            && self
+                .in_flight
+                .iter()
+                .all(|frame| Arc::strong_count(frame) > 1)
     }
 }
 
@@ -349,9 +565,9 @@ fn display_size(engine: &IMFMediaEngine) -> Result<(u32, u32)> {
         engine.GetNativeVideoSize(Some(&mut width), Some(&mut height))?;
         if engine
             .GetVideoAspectRatio(Some(&mut across), Some(&mut down))
-            .is_ok() &&
-            across > 0 &&
-            down > 0
+            .is_ok()
+            && across > 0
+            && down > 0
         {
             width = (height as u64 * across as u64 / down as u64).min(u32::MAX as u64) as u32;
         }
@@ -395,6 +611,8 @@ struct Worker {
     last_position: Instant,
     /// Media Foundation's count of dropped frames, which starts again after a seek.
     last_dropped: u32,
+    /// Only reselect the track that we disabled. The page may have other tracks.
+    hidden_track: Option<u32>,
 }
 
 impl Worker {
@@ -402,21 +620,115 @@ impl Worker {
         let _ = self.sender.send(event);
     }
 
+    fn select_video(&self, index: u32, enabled: bool) -> Result<()> {
+        let engine: IMFMediaEngineEx = self.shared.engine.0.cast()?;
+        unsafe {
+            engine.SetStreamSelection(index, enabled)?;
+            if let Err(error) = engine.ApplyStreamSelections() {
+                let _ = engine.SetStreamSelection(index, !enabled);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn audio_only(&self) -> Result<u32> {
+        use windows::Win32::System::Com::StructuredStorage::PropVariantToGUID;
+        let engine: IMFMediaEngineEx = self.shared.engine.0.cast()?;
+        let mut video = None;
+        unsafe {
+            if !engine.HasAudio().as_bool() {
+                return Err(MF_E_NOT_AVAILABLE.into());
+            }
+            for index in 0..engine.GetNumberOfStreams()? {
+                if !engine.GetStreamSelection(index)?.as_bool() {
+                    continue;
+                }
+                let kind = engine
+                    .GetStreamAttribute(index, &MF_MT_MAJOR_TYPE)
+                    .and_then(|v| PropVariantToGUID(&v));
+                if kind.is_ok_and(|k| k == MFMediaType_Video)
+                    || engine.GetStreamAttribute(index, &MF_MT_FRAME_SIZE).is_ok()
+                {
+                    video = Some(index);
+                    break;
+                }
+            }
+        }
+        let index = video.ok_or(Error::from(MF_E_INVALIDMEDIATYPE))?;
+        self.select_video(index, false)?;
+        Ok(index)
+    }
+
     fn run(mut self, messages: Receiver<Message>) {
+        let mut hidden_since = None;
+        let mut tried = false;
+        let mut last_attempt = None::<Instant>;
+        let mut last_wake = Instant::now();
         loop {
             let engine = &self.shared.engine.0;
             let playing = unsafe { !engine.IsPaused().as_bool() && !engine.IsEnded().as_bool() };
-            let ticking = self.has_video &&
-                self.shared.visible.load(Ordering::Relaxed) &&
-                (playing || self.shared.wants_frame.load(Ordering::Relaxed));
+            let visible = self.shared.visible.load(Ordering::Relaxed);
+            if visible {
+                hidden_since = None;
+                tried = false;
+                if let Some(index) = self.hidden_track
+                    && last_attempt.is_none_or(|t| t.elapsed() >= POSITION_INTERVAL)
+                {
+                    last_attempt = Some(Instant::now());
+                    let result = self.select_video(index, true);
+                    video_trace(format_args!("restore video {result:?}"));
+                    if result.is_ok() {
+                        self.hidden_track = None;
+                        last_wake = Instant::now();
+                        self.shared.wants_frame.store(true, Ordering::Relaxed);
+                    }
+                }
+            // Windows can crash when reselecting a track in a byte-stream MP4.
+            // Only MSE supports this optimization here. For file playback we
+            // keep draining ticks without transferring or drawing any frames.
+            } else if self.media_source
+                && playing
+                && self.has_video
+                && !tried
+                && hidden_since.get_or_insert_with(Instant::now).elapsed()
+                    >= Duration::from_millis(350)
+                && !self.waiting
+                && !unsafe { engine.IsSeeking().as_bool() }
+            {
+                tried = true;
+                last_attempt = None;
+                if self.hidden_track.is_none() {
+                    let result = self.audio_only();
+                    video_trace(format_args!("audio only {result:?}"));
+                    self.hidden_track = result.ok();
+                }
+            }
+            // A paused seek can take a while to deliver its first picture.
+            // Fall back to the position timer instead of polling at 250 Hz.
+            let needs_frame = self.has_video
+                && visible
+                && self.hidden_track.is_none()
+                && (playing || self.shared.wants_frame.load(Ordering::Relaxed));
+            let ticking =
+                needs_frame && (playing || last_wake.elapsed() < Duration::from_millis(500));
             let message = if ticking {
                 match messages.try_recv() {
                     Ok(message) => Some(message),
                     Err(TryRecvError::Empty) => None,
                     Err(TryRecvError::Disconnected) => break,
                 }
-            } else if playing || self.seeked {
-                match messages.recv_timeout(POSITION_INTERVAL) {
+            } else if playing
+                || self.seeked
+                || needs_frame
+                || (visible && self.hidden_track.is_some())
+            {
+                let interval = if !visible && self.hidden_track.is_some() {
+                    Duration::from_millis(250)
+                } else {
+                    POSITION_INTERVAL
+                };
+                match messages.recv_timeout(interval) {
                     Ok(message) => Some(message),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -430,19 +742,27 @@ impl Worker {
             match message {
                 Some(Message::Stop) => break,
                 Some(Message::Event(event)) => {
+                    last_wake = Instant::now();
                     self.handle(event);
                     if self.seeked {
                         self.finish_seek();
                     }
                 },
-                Some(Message::Wake) => {},
+                Some(Message::Wake) => {
+                    last_wake = Instant::now();
+                    if !self.shared.visible.load(Ordering::Relaxed)
+                        && let Some(video) = &mut self.video
+                    {
+                        video.trim_buffers();
+                    }
+                },
                 None => {
                     if self.seeked {
                         self.finish_seek();
                     }
-                    if ticking {
+                    if needs_frame {
                         self.tick();
-                    } else if self.has_video {
+                    } else if self.has_video && self.hidden_track.is_none() {
                         // An engine that is never asked for frames gets stuck for good.
                         self.has_new_frame();
                     }
@@ -602,11 +922,11 @@ impl Worker {
                 self.waiting = true;
                 self.report_state(false);
             },
-            MF_MEDIA_ENGINE_EVENT_LOADEDDATA |
-            MF_MEDIA_ENGINE_EVENT_CANPLAY |
-            MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH |
-            MF_MEDIA_ENGINE_EVENT_PLAYING |
-            MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED => {
+            MF_MEDIA_ENGINE_EVENT_LOADEDDATA
+            | MF_MEDIA_ENGINE_EVENT_CANPLAY
+            | MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH
+            | MF_MEDIA_ENGINE_EVENT_PLAYING
+            | MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED => {
                 self.waiting = false;
                 self.report_state(false);
             },
@@ -619,12 +939,16 @@ impl Worker {
                 self.seeked = true;
             },
             MF_MEDIA_ENGINE_EVENT_ENDED => {
+                if let Some(video) = &mut self.video {
+                    video.trim_buffers();
+                    video.textures = None;
+                }
                 self.send(PlayerEvent::PositionChanged(self.shared.duration()));
                 self.send(PlayerEvent::EndOfStream);
             },
-            MF_MEDIA_ENGINE_EVENT_ERROR |
-            MF_MEDIA_ENGINE_EVENT_RESOURCELOST |
-            MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR => {
+            MF_MEDIA_ENGINE_EVENT_ERROR
+            | MF_MEDIA_ENGINE_EVENT_RESOURCELOST
+            | MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR => {
                 let error = unsafe { self.shared.engine.0.GetError() }
                     .map(|error| unsafe { (error.GetErrorCode(), error.GetExtendedErrorCode()) });
                 self.send(PlayerEvent::Error(format!(
@@ -662,10 +986,13 @@ impl MediaFoundationPlayer {
         };
         let video = match renderer {
             Some(renderer) => Some(Video {
+                surfaces: vec![],
+                sharing_failed: false,
                 graphics: Graphics::get()?,
                 renderer,
                 textures: None,
                 in_flight: vec![],
+                frames_with_spare: 0,
             }),
             None => None,
         };
@@ -710,6 +1037,7 @@ impl MediaFoundationPlayer {
             reported: None,
             last_position: Instant::now(),
             last_dropped: 0,
+            hidden_track: None,
         };
         thread::Builder::new()
             .name("MediaPlayer".into())
@@ -903,7 +1231,7 @@ impl Player for MediaFoundationPlayer {
     }
 
     fn push_data(&self, data: Vec<u8>) -> PlayerResult<()> {
-        let room = self.bytes.push(&data);
+        let room = self.bytes.push(data);
         self.load()?;
         room.then_some(()).ok_or(PlayerError::EnoughData)
     }

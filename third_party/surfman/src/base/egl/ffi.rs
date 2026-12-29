@@ -59,6 +59,7 @@ pub(crate) struct EGLExtensionFunctions {
             attrib_list: *const EGLAttrib,
         ) -> EGLDeviceEXT,
     >,
+    pub(crate) ReleaseDeviceANGLE: Option<extern "system" fn(device: EGLDeviceEXT) -> EGLBoolean>,
     pub(crate) GetNativeClientBufferANDROID:
         Option<extern "C" fn(buffer: *const c_void) -> EGLClientBuffer>,
     pub(crate) QueryDeviceAttribEXT: Option<
@@ -87,6 +88,7 @@ pub(crate) static EGL_EXTENSION_FUNCTIONS: LazyLock<EGLExtensionFunctions> = Laz
             ImageTargetTexture2DOES: cast(get(c"glEGLImageTargetTexture2DOES")),
 
             CreateDeviceANGLE: cast(get(c"eglCreateDeviceANGLE")),
+            ReleaseDeviceANGLE: cast(get(c"eglReleaseDeviceANGLE")),
             GetNativeClientBufferANDROID: cast(get(c"eglGetNativeClientBufferANDROID")),
             QueryDeviceAttribEXT: cast(get(c"eglQueryDeviceAttribEXT")),
             QueryDisplayAttribEXT: cast(get(c"eglQueryDisplayAttribEXT")),

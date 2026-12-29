@@ -15,9 +15,9 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{BOOL, Error, GUID, IUnknown, Interface, Ref, Result, implement};
 
 /// Bytes kept in memory for one file.
-const CAPACITY: u64 = 64 << 20;
+const CAPACITY: u64 = 16 << 20;
 /// Bytes kept behind the last read, as audio and video are read at slightly different places.
-const KEEP_BEHIND: u64 = 8 << 20;
+const KEEP_BEHIND: u64 = 3 << 20;
 /// A paused download goes on when fewer bytes than this are left ahead.
 const LOW_WATER: u64 = 4 << 20;
 /// How far ahead of the download a read waits for it instead of asking for another one.
@@ -59,20 +59,53 @@ unsafe impl Send for State {}
 
 impl State {
     /// The end of the bytes held without a gap from `offset`.
-    fn held_until(&self, mut offset: u64) -> u64 {
-        while let Some((start, chunk)) = self.chunks.range(..=offset).next_back() {
-            let end = start + chunk.len() as u64;
-            if end <= offset {
-                break;
-            }
-            offset = end;
+    fn held_until(&self, offset: u64) -> u64 {
+        self.coverage(offset, u64::MAX)
+    }
+
+    /// Small decoder reads shouldn't walk the entire download buffer. Find
+    /// the first piece once, then walk adjacent pieces only up to the limit.
+    fn coverage(&self, offset: u64, limit: u64) -> u64 {
+        let Some((&start, chunk)) = self.chunks.range(..=offset).next_back() else {
+            return offset;
+        };
+        let mut end = start + chunk.len() as u64;
+        if end <= offset {
+            return offset;
         }
-        offset
+        if end < limit {
+            for (&next, bytes) in self.chunks.range(end..limit) {
+                if next != end {
+                    break;
+                }
+                end += bytes.len() as u64;
+            }
+        }
+        end.min(limit)
+    }
+
+    fn insert_download(&mut self, data: Vec<u8>) {
+        // Sequential downloads already own their bytes. Range retries and
+        // overlapping seeks still have to fill only the gaps in the map.
+        if !data.is_empty() &&
+            data.capacity() <= data.len().saturating_add(4096) &&
+            self.chunks.last_key_value().is_none_or(|(start, bytes)| {
+                start + bytes.len() as u64 <= self.next
+            })
+        {
+            let len = data.len() as u64;
+            self.chunks.insert(self.next, data);
+            self.held += len;
+            self.next += len;
+        } else {
+            self.insert(&data);
+        }
     }
 
     fn insert(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
-            let held = self.held_until(self.next) - self.next;
+            let limit = self.next.saturating_add(data.len() as u64);
+            let held = self.coverage(self.next, limit) - self.next;
             let skip = held.min(data.len() as u64);
             self.next += skip;
             data = &data[skip as usize..];
@@ -127,7 +160,7 @@ impl State {
             .saturating_add(length)
             .min(self.length.unwrap_or(u64::MAX))
             .max(offset);
-        (self.held_until(offset) >= end).then_some(end)
+        (self.coverage(offset, end) == end).then_some(end)
     }
 
     /// Copies held bytes to `buffer`, which has room for `end - offset` bytes.
@@ -155,7 +188,7 @@ impl State {
             Some((offset, _)) => self.held_until(offset),
             None if self.active => return None,
             None => {
-                let end = self.held_until(self.last_read);
+                let end = self.coverage(self.last_read, self.last_read.saturating_add(LOW_WATER));
                 if end - self.last_read >= LOW_WATER {
                     return None;
                 }
@@ -206,12 +239,12 @@ impl Bytes {
 
     /// Takes the next bytes of the download. Returns false when the download should stop: it is
     /// asked for again when there is room.
-    pub(crate) fn push(&self, data: &[u8]) -> bool {
+    pub(crate) fn push(&self, data: Vec<u8>) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return true;
         }
-        state.insert(data);
+        state.insert_download(data);
         self.serve(&mut state);
         let room = state.make_room();
         state.active = room;
@@ -469,6 +502,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_stop_at_the_limit_or_first_gap() {
+        let mut state = State::default();
+        for i in 0..128 {
+            state.insert(&[i; 32]);
+        }
+        assert_eq!(state.coverage(10, 14), 14);
+        assert_eq!(state.read_end(31, 2), Some(33));
+        assert_eq!(state.read_end(4096, 0), Some(4096));
+        state.chunks.remove(&64);
+        assert_eq!(state.coverage(31, 4000), 64);
+        assert_eq!(state.read_end(64, 1), None);
+        assert_eq!(state.read_end(96, 4000), Some(4096));
+    }
+
+    #[test]
     fn pieces_join_and_gaps_are_asked_for() {
         let mut state = State {
             ranges: true,
@@ -495,6 +543,20 @@ mod tests {
     }
 
     #[test]
+    fn sequential_download_reuses_bytes_and_range_retries_preserve_them() {
+        let mut state = State::default();
+        let data = vec![1; 32];
+        let ptr = data.as_ptr();
+        state.insert_download(data);
+        assert_eq!(state.chunks[&0].as_ptr(), ptr);
+        state.next = 16;
+        state.insert_download(vec![2; 32]);
+        assert_eq!(state.held, 48);
+        assert_eq!(state.chunks[&0], [1; 32]);
+        assert_eq!(state.chunks[&32], [2; 16]);
+    }
+
+    #[test]
     fn memory_stays_bounded() {
         let mut state = State::default();
         let piece = vec![0; 1 << 20];
@@ -503,8 +565,11 @@ mod tests {
         }
         // Nothing was read yet, so nothing may be dropped.
         assert_eq!(state.held_until(0), CAPACITY + (1 << 20));
-        state.last_read = 20 << 20;
+        state.last_read = CAPACITY / 2;
         assert!(state.make_room());
-        assert!(state.held <= CAPACITY && state.held_until(20 << 20) == CAPACITY + (1 << 20));
+        assert_eq!(state.held, CAPACITY);
+        assert_eq!(state.held_until(0), 0);
+        assert_eq!(state.held_until(1 << 20), CAPACITY + (1 << 20));
+        assert_eq!(state.held_until(state.last_read), CAPACITY + (1 << 20));
     }
 }

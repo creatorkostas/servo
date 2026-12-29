@@ -2,13 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::LazyCell;
+use std::cell::{Cell, LazyCell};
+use std::rc::{Rc, Weak};
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Namespace, ns};
+use indexmap::IndexMap;
 use js::context::JSContext;
 use js::rust::HandleObject;
-use rustc_hash::FxHashMap;
+use rustc_hash::FxBuildHasher;
 use script_bindings::callback::{OwnerWindow, RootedCallback, TracedCallback};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
@@ -33,8 +35,15 @@ pub(crate) struct MutationObserver {
     reflector_: Reflector,
     callback: TracedCallback<MutationCallback>,
     record_queue: DomRefCell<Vec<Dom<MutationRecord>>>,
-    node_list: DomRefCell<Vec<Dom<Node>>>,
+    /// Only nodes own their registration lists. An observer must not keep
+    /// otherwise unreachable targets (including entire detached trees) alive.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Weak references to lists counted on their nodes"]
+    node_list: DomRefCell<Vec<Weak<ObserverList>>>,
+    pending: Cell<bool>,
 }
+
+pub(crate) type ObserverList = DomRefCell<Vec<RegisteredObserver>>;
 
 pub(crate) enum Mutation<'a> {
     Attribute {
@@ -89,7 +98,13 @@ impl MutationObserver {
             callback: callback.to_traced(),
             record_queue: DomRefCell::new(vec![]),
             node_list: DomRefCell::new(vec![]),
+            pending: Cell::new(false),
         }
+    }
+
+    /// Return the previous membership in the agent's pending observer set.
+    pub(crate) fn set_pending(&self, pending: bool) -> bool {
+        self.pending.replace(pending)
     }
 
     pub(crate) fn record_queue(&self) -> &DomRefCell<Vec<Dom<MutationRecord>>> {
@@ -112,19 +127,35 @@ impl MutationObserver {
             return;
         }
         // Step 1 Let interestedObservers be an empty map.
-        let mut interested_observers: FxHashMap<DomRoot<MutationObserver>, Option<DOMString>> =
-            FxHashMap::default();
+        // A single match is common. Keep it inline and only allocate an
+        // ordered map for additional observers. The same observer may match
+        // both the target and an ancestor requesting old values.
+        let mut first = None;
+        let mut others = IndexMap::<_, _, FxBuildHasher>::default();
+        let mut include = |observer: DomRoot<MutationObserver>, value: Option<DOMString>| {
+            let Some((first_observer, first_value)) = &mut first else {
+                first = Some((observer, value));
+                return;
+            };
+            let old = if *first_observer == observer {
+                first_value
+            } else {
+                others.entry(observer).or_insert(None)
+            };
+            if value.is_some() {
+                *old = value;
+            }
+        };
 
         // Step 2 Let nodes be the inclusive ancestors of target.
         // Step 3 For each node in nodes ...
         for node in target.inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No) {
-            let registered = node.registered_mutation_observers();
-            if registered.is_none() {
+            let Some(registered) = node.registered_mutation_observers() else {
                 continue;
-            }
+            };
 
             // Step 3 ... and then for each registered of node’s registered observer list:
-            for registered in &*registered.unwrap() {
+            for registered in &*registered.borrow() {
                 // 3.2 "1": node is not target and options["subtree"] is false
                 if *node != target && !registered.options.subtree {
                     continue;
@@ -161,13 +192,13 @@ impl MutationObserver {
                         // 3.2.2 If interestedObservers[mo] does not exist, then set interestedObservers[mo] to null.
                         if registered.options.attribute_old_value {
                             // 3.2.3 ... type is "attributes" and options["attributeOldValue"] is true ...
-                            interested_observers.insert(
+                            include(
                                 mo,
                                 old_value.map(|attr_value| DOMString::from(&**attr_value)),
                             );
                         } else {
                             // 3.2.2 If interestedObservers[mo] does not exist, then set interestedObservers[mo] to null.
-                            interested_observers.entry(mo).or_insert(None);
+                            include(mo, None);
                         }
                     },
                     // 3.2 "4"
@@ -180,11 +211,10 @@ impl MutationObserver {
                         let mo = registered.observer.as_rooted();
                         if registered.options.character_data_old_value {
                             // 3.2.3 ... type is "characterData" and options["characterDataOldValue"] is true
-                            interested_observers
-                                .insert(mo, Some(DOMString::from(old_value.as_str())));
+                            include(mo, Some(DOMString::from(old_value.as_str())));
                         } else {
                             // 3.2.2 If interestedObservers[mo] does not exist, then set interestedObservers[mo] to null.
-                            interested_observers.entry(mo).or_insert(None);
+                            include(mo, None);
                         }
                     },
                     // 3.2 "5"
@@ -196,14 +226,14 @@ impl MutationObserver {
                         // 3.2.1 Let mo be registered’s observer.
                         let mo = registered.observer.as_rooted();
                         // 3.2.2 If interestedObservers[mo] does not exist, then set interestedObservers[mo] to null.
-                        interested_observers.entry(mo).or_insert(None);
+                        include(mo, None);
                     },
                 }
             }
         }
 
         // Step 4 For each observer → mappedOldValue of interestedObservers:
-        for (observer, mapped_old_value) in interested_observers {
+        for (observer, mapped_old_value) in first.into_iter().chain(others) {
             // Step 4.1 Let record be a new MutationRecord object ...
             let record = match *attr_type {
                 Mutation::Attribute {
@@ -252,9 +282,9 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         callback: RootedCallback<MutationCallback>,
     ) -> Fallible<DomRoot<MutationObserver>> {
         global.set_exists_mut_observer();
-        let observer = MutationObserver::new_with_proto(cx, global, proto, callback);
-        ScriptThread::mutation_observers().add_mutation_observer(&observer);
-        Ok(observer)
+        Ok(MutationObserver::new_with_proto(
+            cx, global, proto, callback,
+        ))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-mutationobserver-observe>
@@ -313,9 +343,10 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         }
 
         // Step 7
+        let registrations = target.ensure_mutation_observers();
         let add_new_observer = {
             let mut replaced = false;
-            for registered in &mut *target.registered_mutation_observers_mut() {
+            for registered in &mut *registrations.borrow_mut() {
                 if registered.observer != self {
                     continue;
                 }
@@ -337,7 +368,7 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
 
         // Step 8
         if add_new_observer {
-            target.add_mutation_observer(RegisteredObserver {
+            registrations.borrow_mut().push(RegisteredObserver {
                 observer: Dom::from_ref(self),
                 options: ObserverOptions {
                     attributes,
@@ -350,7 +381,12 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
                 },
             });
 
-            self.node_list.borrow_mut().push(Dom::from_ref(target));
+            let mut lists = self.node_list.borrow_mut();
+            // Prune collected targets before growing the backing store.
+            if lists.len() == lists.capacity() {
+                lists.retain(|list| list.strong_count() > 0);
+            }
+            lists.push(Rc::downgrade(&registrations));
         }
 
         Ok(())
@@ -371,16 +407,12 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
     /// <https://dom.spec.whatwg.org/#dom-mutationobserver-disconnect>
     fn Disconnect(&self) {
         // Step 1
-        let nodes = self
-            .node_list
-            .borrow()
-            .iter()
-            .map(|node| node.as_rooted())
-            .collect::<Vec<_>>();
-        self.node_list.borrow_mut().clear();
-
-        for node in nodes {
-            node.remove_mutation_observer(self);
+        for list in self.node_list.borrow_mut().drain(..) {
+            if let Some(registrations) = list.upgrade() {
+                registrations
+                    .borrow_mut()
+                    .retain(|entry| entry.observer != self);
+            }
         }
 
         // Step 2

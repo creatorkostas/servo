@@ -6,6 +6,8 @@
 #![allow(clippy::type_complexity)]
 
 mod media_thread;
+#[cfg(windows)]
+pub mod d3d;
 
 use std::sync::Mutex;
 

@@ -110,7 +110,7 @@ use crate::dom::iterators::{
     ShadowIncluding, UnrootedAncestorIterator, UnrootedFollowingFlatTreeNodesTraversal,
     UnrootedFollowingNodeIterator, UnrootedPrecedingNodeIterator,
 };
-use crate::dom::mutationobserver::{Mutation, MutationObserver, RegisteredObserver};
+use crate::dom::mutationobserver::{Mutation, MutationObserver, ObserverList};
 use crate::dom::node::iterators::{
     FollowingNodeIterator, PrecedingNodeIterator, SimpleNodeIterator, TreeIterator,
     UnrootedSimpleNodeIterator, UnrootedTreeIterator,
@@ -779,39 +779,18 @@ impl Node {
         cmp & NodeConstants::DOCUMENT_POSITION_PRECEDING != 0
     }
 
-    /// Return all registered mutation observers for this node. Lazily initialize the
-    /// raredata if it does not exist.
-    pub(crate) fn registered_mutation_observers_mut(&self) -> RefMut<'_, Vec<RegisteredObserver>> {
-        RefMut::map(self.ensure_rare_data(), |rare_data| {
-            &mut rare_data.mutation_observers
-        })
-    }
-
-    pub(crate) fn registered_mutation_observers(&self) -> Option<Ref<'_, Vec<RegisteredObserver>>> {
-        let rare_data = self.rare_data.borrow();
-        if rare_data.is_none() {
-            return None;
-        }
-        Some(Ref::map(rare_data, |rare_data| {
-            &rare_data.as_ref().unwrap().mutation_observers
-        }))
-    }
-
-    /// Add a new mutation observer for a given node.
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub(crate) fn add_mutation_observer(&self, observer: RegisteredObserver) {
-        self.ensure_rare_data().mutation_observers.push(observer);
-    }
-
-    /// Removes the mutation observer for a given node.
-    pub(crate) fn remove_mutation_observer(&self, observer: &MutationObserver) {
-        let mut rare_data = self.rare_data.borrow_mut();
-        let Some(rare_data) = rare_data.as_mut() else {
-            return;
-        };
-        rare_data
+    pub(crate) fn ensure_mutation_observers(&self) -> Rc<ObserverList> {
+        self.ensure_rare_data()
             .mutation_observers
-            .retain(|registered_observer| &*registered_observer.observer != observer)
+            .get_or_insert_with(Default::default)
+            .clone()
+    }
+
+    pub(crate) fn registered_mutation_observers(&self) -> Option<Ref<'_, ObserverList>> {
+        Ref::filter_map(self.rare_data.borrow(), |data| {
+            data.as_ref()?.mutation_observers.as_deref()
+        })
+        .ok()
     }
 
     /// Returns a string that describes this node.

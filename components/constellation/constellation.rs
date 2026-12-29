@@ -404,7 +404,7 @@ pub struct Constellation<STF, SWF> {
     /// storage-related threads.  There are two groups of storage
     /// threads: one for public browsing, and one for private
     /// browsing.
-    pub(crate) private_storage_threads: StorageThreads,
+    pub(crate) private_storage_threads: crate::PrivateStorage,
 
     /// A channel for the constellation to send messages to the font
     /// cache thread.
@@ -588,7 +588,7 @@ pub struct InitialConstellationState {
     pub public_storage_threads: StorageThreads,
 
     /// A channel to the storage thread.
-    pub private_storage_threads: StorageThreads,
+    pub private_storage_threads: crate::PrivateStorage,
 
     /// A channel to the time profiler thread.
     pub time_profiler_chan: time::ProfilerChan,
@@ -2872,22 +2872,6 @@ where
         // Channels to receive signals when threads are done exiting.
         let (core_ipc_sender, core_ipc_receiver) =
             generic_channel::oneshot().expect("Failed to create IPC channel!");
-        let (public_client_storage_generic_sender, public_client_storage_generic_receiver) =
-            generic_channel::channel().expect("Failed to create generic channel!");
-        let (private_client_storage_generic_sender, private_client_storage_generic_receiver) =
-            generic_channel::channel().expect("Failed to create generic channel!");
-        let (private_cache_storage_generic_sender, private_cache_storage_generic_receiver) =
-            generic_channel::channel().expect("Failed to create generic channel!");
-        let (public_cache_storage_generic_sender, public_cache_storage_generic_receiver) =
-            generic_channel::channel().expect("Failed to create generic channel!");
-        let (public_indexeddb_ipc_sender, public_indexeddb_ipc_receiver) =
-            generic_channel::channel().expect("Failed to create generic channel!");
-        let (private_indexeddb_ipc_sender, private_indexeddb_ipc_receiver) =
-            generic_channel::channel().expect("Failed to create generic channel!");
-        let (public_web_storage_generic_sender, public_web_storage_generic_receiver) =
-            generic_channel::channel().expect("Failed to create generic channel!");
-        let (private_web_storage_generic_sender, private_web_storage_generic_receiver) =
-            generic_channel::channel().expect("Failed to create generic channel!");
 
         debug!("Exiting core resource threads.");
         if let Err(e) = self
@@ -2906,70 +2890,29 @@ where
             }
         }
 
-        debug!("Exiting public client storage thread.");
-        if let Err(e) = generic_channel::GenericSend::send(
-            &self.public_storage_threads,
-            ClientStorageThreadMessage::Exit(public_client_storage_generic_sender),
-        ) {
-            warn!("Exit public client storage thread failed ({})", e);
-        }
-        debug!("Exiting private client storage thread.");
-        if let Err(e) = generic_channel::GenericSend::send(
-            &self.private_storage_threads,
-            ClientStorageThreadMessage::Exit(private_client_storage_generic_sender),
-        ) {
-            warn!("Exit private client storage thread failed ({})", e);
-        }
-
-        debug!("Exiting public cache storage thread.");
-        if let Err(e) = generic_channel::GenericSend::send(
-            &self.public_storage_threads,
-            CacheStorageThreadMessage::Exit(public_cache_storage_generic_sender),
-        ) {
-            warn!("Exit public cache storage thread failed ({})", e);
-        }
-        debug!("Exiting private cache storage thread.");
-        if let Err(e) = generic_channel::GenericSend::send(
-            &self.private_storage_threads,
-            CacheStorageThreadMessage::Exit(private_cache_storage_generic_sender),
-        ) {
-            warn!("Exit private cache storage thread failed ({})", e);
-        }
-
-        debug!("Exiting public indexeddb resource threads.");
-        if let Err(e) =
-            self.public_storage_threads
-                .send(IndexedDBThreadMsg::Sync(SyncOperation::Exit(
-                    public_indexeddb_ipc_sender,
-                )))
-        {
-            warn!("Exit public indexeddb thread failed ({})", e);
-        }
-
-        debug!("Exiting private indexeddb resource threads.");
-        if let Err(e) =
-            self.private_storage_threads
-                .send(IndexedDBThreadMsg::Sync(SyncOperation::Exit(
-                    private_indexeddb_ipc_sender,
-                )))
-        {
-            warn!("Exit private indexeddb thread failed ({})", e);
-        }
-
-        debug!("Exiting public web storage thread.");
-        if let Err(e) = generic_channel::GenericSend::send(
-            &self.public_storage_threads,
-            WebStorageThreadMsg::Exit(public_web_storage_generic_sender),
-        ) {
-            warn!("Exit public web storage thread failed ({})", e);
-        }
-
-        debug!("Exiting private web storage thread.");
-        if let Err(e) = generic_channel::GenericSend::send(
-            &self.private_storage_threads,
-            WebStorageThreadMsg::Exit(private_web_storage_generic_sender),
-        ) {
-            warn!("Exit private web storage thread failed ({})", e);
+        // Request all exits before waiting for any replies. Closing an unused
+        // private group drops its factory without ever opening the database.
+        let private = self.private_storage_threads.close();
+        let mut storage_exits = Vec::new();
+        for threads in std::iter::once(&self.public_storage_threads).chain(private.as_ref()) {
+            let mut channel = |name| {
+                let (sender, receiver) = generic_channel::channel().expect("Storage exit channel");
+                storage_exits.push((name, receiver));
+                sender
+            };
+            if let Err(e) = threads.send(ClientStorageThreadMessage::Exit(channel("client"))) {
+                warn!("Exit client storage thread failed ({e})");
+            }
+            if let Err(e) = threads.send(CacheStorageThreadMessage::Exit(channel("cache"))) {
+                warn!("Exit cache storage thread failed ({e})");
+            }
+            let exit = SyncOperation::Exit(channel("IndexedDB"));
+            if let Err(e) = threads.send(IndexedDBThreadMsg::Sync(exit)) {
+                warn!("Exit IndexedDB thread failed ({e})");
+            }
+            if let Err(e) = threads.send(WebStorageThreadMsg::Exit(channel("web"))) {
+                warn!("Exit web storage thread failed ({e})");
+            }
         }
 
         #[cfg(feature = "bluetooth")]
@@ -3040,29 +2983,10 @@ where
         if let Err(e) = core_ipc_receiver.recv() {
             warn!("Exit resource thread failed ({:?})", e);
         }
-        if let Err(e) = public_client_storage_generic_receiver.recv() {
-            warn!("Exit public client storage thread failed ({:?})", e);
-        }
-        if let Err(e) = private_client_storage_generic_receiver.recv() {
-            warn!("Exit private client storage thread failed ({:?})", e);
-        }
-        if let Err(e) = private_cache_storage_generic_receiver.recv() {
-            warn!("Exit private cache storage thread failed ({:?})", e);
-        }
-        if let Err(e) = public_cache_storage_generic_receiver.recv() {
-            warn!("Exit public cache storage thread failed ({:?})", e);
-        }
-        if let Err(e) = public_indexeddb_ipc_receiver.recv() {
-            warn!("Exit public indexeddb thread failed ({:?})", e);
-        }
-        if let Err(e) = private_indexeddb_ipc_receiver.recv() {
-            warn!("Exit private indexeddb thread failed ({:?})", e);
-        }
-        if let Err(e) = public_web_storage_generic_receiver.recv() {
-            warn!("Exit public web storage thread failed ({:?})", e);
-        }
-        if let Err(e) = private_web_storage_generic_receiver.recv() {
-            warn!("Exit private web storage thread failed ({:?})", e);
+        for (name, receiver) in storage_exits {
+            if let Err(e) = receiver.recv() {
+                warn!("Waiting for {name} storage shutdown failed ({e:?})");
+            }
         }
 
         debug!("Shutting-down IPC router thread in constellation.");

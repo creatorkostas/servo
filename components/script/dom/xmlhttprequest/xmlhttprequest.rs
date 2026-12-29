@@ -219,6 +219,8 @@ pub(crate) struct XMLHttpRequest {
     status: DomRefCell<HttpStatus>,
     #[no_trace]
     response: DomRefCell<BytesMut>,
+    // DONE handlers may consume the body before load and loadend fire.
+    received_bytes: Cell<u64>,
     response_type: Cell<XMLHttpRequestResponseType>,
     response_xml: MutNullableDom<Document>,
     response_blob: MutNullableDom<Blob>,
@@ -267,6 +269,7 @@ impl XMLHttpRequest {
             response_url: DomRefCell::new(String::new()),
             status: DomRefCell::new(HttpStatus::new_error()),
             response: DomRefCell::new(BytesMut::new()),
+            received_bytes: Cell::new(0),
             response_type: Cell::new(XMLHttpRequestResponseType::_empty),
             response_xml: Default::default(),
             response_blob: Default::default(),
@@ -455,7 +458,7 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
                 *self.request_headers.safe_borrow_mut(cx.no_gc()) = HeaderMap::new();
                 self.send_flag.set(false);
                 self.upload_listener.set(false);
-                *self.status.safe_borrow_mut(cx.no_gc()) = HttpStatus::new_error();
+                self.clear_response(cx.no_gc());
 
                 // Step 13
                 if self.ready_state.get() != XMLHttpRequestState::Opened {
@@ -868,9 +871,7 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
         if self.ready_state.get() == XMLHttpRequestState::Done {
             self.change_ready_state(cx, XMLHttpRequestState::Unsent);
             self.response_status.set(Err(()));
-            *self.status.safe_borrow_mut(cx.no_gc()) = HttpStatus::new_error();
-            self.response.safe_borrow_mut(cx.no_gc()).clear();
-            self.response_headers.safe_borrow_mut(cx.no_gc()).clear();
+            self.clear_response(cx.no_gc());
         }
     }
 
@@ -1012,7 +1013,9 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
                 }
             },
             // Step 1
-            _ if self.ready_state.get() != XMLHttpRequestState::Done => {
+            _ if self.ready_state.get() != XMLHttpRequestState::Done ||
+                self.response_status.get().is_err() =>
+            {
                 rval.set(NullValue());
             },
             // Step 2
@@ -1217,6 +1220,7 @@ impl XMLHttpRequest {
                 self.response
                     .safe_borrow_mut(cx.no_gc())
                     .extend_from_slice(&partial_response);
+                self.received_bytes.set(self.response.borrow().len() as u64);
                 if !self.sync.get() {
                     if self.ready_state.get() == XMLHttpRequestState::HeadersReceived {
                         self.ready_state.set(XMLHttpRequestState::Loading);
@@ -1262,9 +1266,7 @@ impl XMLHttpRequest {
 
                 self.discard_subsequent_responses();
                 self.send_flag.set(false);
-                *self.status.safe_borrow_mut(cx.no_gc()) = HttpStatus::new_error();
-                self.response_headers.safe_borrow_mut(cx.no_gc()).clear();
-                // XXXManishearth set response to NetworkError
+                self.clear_response(cx.no_gc());
                 self.change_ready_state(cx, XMLHttpRequestState::Done);
                 return_if_fetch_was_terminated!();
 
@@ -1289,6 +1291,18 @@ impl XMLHttpRequest {
                 self.dispatch_response_progress_event(cx, atom!("loadend"));
             },
         }
+    }
+
+    fn clear_response(&self, no_gc: &NoGC) {
+        *self.status.safe_borrow_mut(no_gc) = HttpStatus::new_error();
+        self.response_url.safe_borrow_mut(no_gc).clear();
+        self.response_headers.safe_borrow_mut(no_gc).clear();
+        *self.response.safe_borrow_mut(no_gc) = BytesMut::new();
+        self.received_bytes.set(0);
+        self.response_xml.set(None);
+        self.response_blob.set(None);
+        self.response_arraybuffer.clear_reference();
+        self.response_json.set(NullValue());
     }
 
     fn terminate_ongoing_fetch(&self, no_gc: &NoGC) {
@@ -1354,7 +1368,7 @@ impl XMLHttpRequest {
     }
 
     fn dispatch_response_progress_event(&self, cx: &mut JSContext, type_: Atom) {
-        let len = self.response.borrow().len() as u64;
+        let len = self.received_bytes.get();
         let total = self
             .response_headers
             .borrow()
@@ -1404,7 +1418,7 @@ impl XMLHttpRequest {
         let mime = normalize_type_string(&self.final_mime_type().to_string());
 
         // Step 3, 4
-        let bytes = self.response.borrow().to_vec();
+        let bytes = std::mem::take(&mut *self.response.safe_borrow_mut(cx.no_gc())).into();
         let blob = Blob::new(cx, &self.global(), BlobImpl::new_from_bytes(bytes, mime));
         self.response_blob.set(Some(&blob));
         blob
@@ -1418,10 +1432,9 @@ impl XMLHttpRequest {
         // Step 5: Set the response object to a new ArrayBuffer with the received bytes
         // For caching purposes, skip this step if the response is already created
         if !self.response_arraybuffer.is_initialized() {
-            let bytes = self.response.borrow();
-
             // If this is not successful, the response won't be set and the function will return None
-            self.response_arraybuffer.set_data(cx, &bytes).ok()?;
+            self.response_arraybuffer.set_data(cx, &self.response.borrow()).ok()?;
+            *self.response.safe_borrow_mut(cx.no_gc()) = BytesMut::new();
         }
 
         // Return the correct ArrayBuffer
@@ -1520,7 +1533,7 @@ impl XMLHttpRequest {
             return rval.set(response_json);
         }
         // Step 2
-        let bytes = self.response.borrow();
+        let bytes = std::mem::take(&mut *self.response.safe_borrow_mut(cx.no_gc()));
         // Step 3
         if bytes.is_empty() {
             return rval.set(NullValue());
@@ -1532,6 +1545,7 @@ impl XMLHttpRequest {
         // that the encoding is always UTF-8 and the UTF-8 BOM is removed,
         // if present, but UTF-16BE/LE BOM must not be honored.
         let json_text = decode_to_utf16_with_bom_removal(&bytes, UTF_8);
+        drop(bytes);
         // Step 5
         unsafe {
             if !JS_ParseJSON(

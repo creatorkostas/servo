@@ -27,5 +27,9 @@ servo-config = { workspace = true }
 servo-media = { workspace = true }
 webrender_api = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+gleam = { workspace = true }
+windows = { workspace = true, features = ["Win32_Graphics_Dxgi", "Win32_System_LibraryLoader"] }
+
 [lints]
 workspace = true

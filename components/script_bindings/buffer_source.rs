@@ -241,6 +241,15 @@ where
         }
     }
 
+    /// Drop this reference without detaching a buffer still held by script.
+    pub fn clear_reference(&self) {
+        match &self.buffer_source {
+            BufferSource::ArrayBufferView(buffer) | BufferSource::ArrayBuffer(buffer) => {
+                buffer.set(ptr::null_mut());
+            },
+        }
+    }
+
     #[expect(clippy::result_unit_err)]
     pub fn get_typed_array(&self) -> Result<RootedTypedArray<T>, ()> {
         TypedArray::from(match &self.buffer_source {

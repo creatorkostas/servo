@@ -44,8 +44,8 @@ use devtools_traits::{
 use embedder_traits::user_contents::{UserContentManagerId, UserContents, UserScript};
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber,
-    InputEventOutcome, JavaScriptEvaluationError, JavaScriptEvaluationId, MediaSessionActionType,
-    ViewportDetails, WebDriverScriptCommand,
+    InputEvent, InputEventOutcome, JavaScriptEvaluationError, JavaScriptEvaluationId,
+    MediaSessionActionType, TouchEvent, TouchEventType, ViewportDetails, WebDriverScriptCommand,
 };
 use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
@@ -55,11 +55,11 @@ use hyper_serde::Serde;
 use jiff::ZonedDateTime;
 use js::context::{JSContext, NoGC};
 use js::glue::GetWindowProxyClass;
-use js::jsapi::{GCOptions, GCReason, JSContext as UnsafeJSContext};
+use js::jsapi::{GCOptions, GCReason, JSContext as UnsafeJSContext, JSGCParamKey};
 use js::jsval::UndefinedValue;
 use js::rust::ParentRuntime;
 use js::rust::wrappers2::{
-    JS_AddInterruptCallback, JS_GC, NonIncrementalGC, PrepareForFullGC, SetWindowProxyClass,
+    JS_AddInterruptCallback, JS_GC, JS_GetGCParameter, NonIncrementalGC, PrepareForFullGC, SetWindowProxyClass,
 };
 use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory};
 use media::WindowGLContext;
@@ -417,7 +417,7 @@ pub struct ScriptThread {
     /// The ScriptThread schedules calls to "update the rendering," but the renderer can
     /// also do this when animating. Renderer-based calls always take precedence.
     #[no_trace]
-    scheduled_update_the_rendering: RefCell<Option<TimerId>>,
+    scheduled_update_the_rendering: RefCell<Option<(TimerId, Instant)>>,
 
     /// Whether an animation tick or ScriptThread-triggered rendering update is pending. This might
     /// either be because the Servo renderer is managing animations and the [`ScriptThread`] has
@@ -434,6 +434,11 @@ pub struct ScriptThread {
 
     /// Set by that timer. The event loop then does the garbage collection.
     needs_heap_shrink: Arc<AtomicBool>,
+    /// A single opportunity to release the large working set of a page load.
+    post_load_due: Arc<AtomicBool>,
+    #[no_trace]
+    post_load_timer: Cell<Option<TimerId>>,
+    last_input: Cell<Option<Instant>>,
 
     #[cfg(feature = "devtools")]
     debugger_global: Option<Dom<DebuggerGlobalScope>>,
@@ -1030,6 +1035,9 @@ impl ScriptThread {
                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
                     scheduled_heap_shrink: Default::default(),
                     needs_heap_shrink: Arc::new(AtomicBool::new(false)),
+                    post_load_due: Arc::new(AtomicBool::new(false)),
+                    post_load_timer: Cell::new(None),
+                    last_input: Cell::new(None),
                     #[cfg(feature = "devtools")]
                     debugger_global: debugger_global
                         .map(|debugger_global| debugger_global.as_traced()),
@@ -1091,19 +1099,25 @@ impl ScriptThread {
         }
 
         let _guard = ScriptUserInteractingGuard::new(self.is_user_interacting.clone());
+        self.last_input.set(Some(Instant::now()));
         document.event_handler().handle_pending_input_events(cx);
     }
 
     fn cancel_scheduled_update_the_rendering(&self) {
-        if let Some(timer_id) = self.scheduled_update_the_rendering.borrow_mut().take() {
+        if let Some((timer_id, _)) = self.scheduled_update_the_rendering.borrow_mut().take() {
             self.timer_scheduler.borrow_mut().cancel_timer(timer_id);
         }
     }
 
     fn schedule_update_the_rendering_timer_if_necessary(&self, delay: Duration) {
-        if self.scheduled_update_the_rendering.borrow().is_some() {
-            return;
+        // An input event may need an earlier frame than a pending idle animation.
+        let deadline = Instant::now() + delay;
+        if let Some((_, pending)) = *self.scheduled_update_the_rendering.borrow() {
+            if pending <= deadline {
+                return;
+            }
         }
+        self.cancel_scheduled_update_the_rendering();
 
         debug!("Scheduling ScriptThread animation frame.");
         let trigger_script_thread_animation = self.needs_rendering_update.clone();
@@ -1114,7 +1128,65 @@ impl ScriptThread {
             duration: delay,
         });
 
-        *self.scheduled_update_the_rendering.borrow_mut() = Some(timer_id);
+        *self.scheduled_update_the_rendering.borrow_mut() = Some((timer_id, deadline));
+    }
+
+    pub(crate) fn schedule_post_load_trim() {
+        with_script_thread(|thread| {
+            if let Some(id) = thread.post_load_timer.take() {
+                thread.cancel_timer(id);
+            }
+            thread.post_load_due.store(false, Ordering::Relaxed);
+            thread.arm_post_load_trim(Duration::from_secs(8));
+        });
+    }
+
+    fn arm_post_load_trim(&self, duration: Duration) {
+        let due = self.post_load_due.clone();
+        let id = self.schedule_timer(TimerEventRequest {
+            callback: Box::new(move || due.store(true, Ordering::Relaxed)),
+            duration,
+        });
+        self.post_load_timer.set(Some(id));
+    }
+
+    #[expect(unsafe_code)]
+    fn trim_after_load(&self, cx: &mut JSContext) {
+        self.post_load_timer.set(None);
+        if self.all_pages_hidden() {
+            return;
+        }
+        if self.last_input.get().is_some_and(|t| t.elapsed() < Duration::from_secs(2)) ||
+            self.documents.borrow().iter().any(|(_, doc)| doc.has_pending_input_or_scroll_events())
+        {
+            // A busy page still needs to release compilation buffers once input stops.
+            self.arm_post_load_trim(Duration::from_secs(3));
+            return;
+        }
+        let bytes = unsafe { JS_GetGCParameter(cx, JSGCParamKey::JSGC_BYTES) };
+        if bytes < 24 * 1024 * 1024 {
+            return;
+        }
+
+        // Reclaim free allocator pages after script compilation. This operation
+        // covers every heap in the process, so coalesce simultaneous page loads.
+        // Leave live JS objects and the timing of major GC to SpiderMonkey.
+        Self::release_free_pages();
+    }
+
+    fn release_free_pages() {
+        // HeapOptimizeResources walks every Windows heap. Never run it on the
+        // script thread, and share one walk across tabs hidden together.
+        static LAST_TRIM: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        let Ok(mut last) = LAST_TRIM.try_lock() else { return };
+        if last.is_some_and(|time| time.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        if thread::Builder::new().name("HeapTrim".into())
+            .spawn(servo_allocator::release_unused).is_ok()
+        {
+            *last = Some(Instant::now());
+        }
     }
 
     fn all_pages_hidden(&self) -> bool {
@@ -1131,6 +1203,7 @@ impl ScriptThread {
             self.schedule_heap_shrink();
         } else if let Some(timer_id) = self.scheduled_heap_shrink.take() {
             self.cancel_timer(timer_id);
+            self.needs_heap_shrink.store(false, Ordering::Relaxed);
         }
     }
 
@@ -1150,11 +1223,15 @@ impl ScriptThread {
     #[expect(unsafe_code)]
     fn shrink_heap(&self, cx: &mut JSContext) {
         self.scheduled_heap_shrink.set(None);
+        // The visibility message can race an already delivered timer callback.
+        if !self.all_pages_hidden() {
+            return;
+        }
         unsafe {
             PrepareForFullGC(cx);
             NonIncrementalGC(cx, GCOptions::Shrink, GCReason::API);
         }
-        servo_allocator::release_unused();
+        Self::release_free_pages();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-rendering>
@@ -1357,11 +1434,6 @@ impl ScriptThread {
         no_gc: &NoGC,
         built_any_display_lists: bool,
     ) {
-        let needs_rendering_update = self
-            .documents
-            .borrow()
-            .iter()
-            .any(|(_, document)| document.needs_rendering_update(no_gc));
         let running_animations = self.documents.borrow().iter().any(|(_, document)| {
             document.is_fully_active() &&
                 !document.window().throttled() &&
@@ -1369,17 +1441,19 @@ impl ScriptThread {
                     document.has_active_request_animation_frame_callbacks())
         });
 
-        // If we are not running animations and no rendering update is
-        // necessary, just exit early and schedule the next rendering update
-        // when it becomes necessary.
-        if !needs_rendering_update && !running_animations {
-            return;
-        }
-
         // If animations are running and a reflow in this event loop iteration
         // produced a display list, rely on the renderer to inform us of the
         // next animation tick / rendering opportunity.
         if running_animations && built_any_display_lists {
+            return;
+        }
+
+        let needs_rendering_update = self
+            .documents
+            .borrow()
+            .iter()
+            .any(|(_, document)| document.needs_rendering_update(no_gc));
+        if !needs_rendering_update && !running_animations {
             return;
         }
 
@@ -1391,11 +1465,11 @@ impl ScriptThread {
         // not changing the DOM. In the later case we can wait a bit longer
         // until the next "update the rendering" call as it's more efficient to
         // slow down rAFs that don't change the DOM.
-        let animation_delay = if !running_animations &&
-            self.documents
-                .borrow()
-                .iter()
-                .any(|(_, document)| document.has_pending_input_or_scroll_events())
+        let animation_delay = if self
+            .documents
+            .borrow()
+            .iter()
+            .any(|(_, document)| document.has_pending_input_or_scroll_events())
         {
             Duration::from_millis(1000 / 120)
         } else if running_animations && !needs_rendering_update {
@@ -1532,6 +1606,8 @@ impl ScriptThread {
 
         if self.needs_heap_shrink.swap(false, Ordering::Relaxed) {
             self.shrink_heap(cx);
+        } else if self.post_load_due.swap(false, Ordering::Relaxed) {
+            self.trim_after_load(cx);
         }
 
         // This must happen last to detect if any change above makes a rendering update necessary.
@@ -3395,6 +3471,21 @@ impl ScriptThread {
             }
         }
 
+        // A cancelled navigation may never deliver an EOF. Drop the parser's
+        // Trusted references even if the response is still streaming, and
+        // cancel any request that has not yet produced a Document.
+        self.incomplete_parser_contexts
+            .0
+            .borrow_mut()
+            .retain(|(id, _)| *id != pipeline_id);
+        self.incomplete_loads.borrow_mut().retain_mut(|load| {
+            if load.pipeline_id != pipeline_id {
+                return true;
+            }
+            load.controller.terminate();
+            false
+        });
+
         // Prevent any further work for this Pipeline.
         self.task_queue
             .remove_tasks_for_exiting_pipeline(&pipeline_id);
@@ -4043,6 +4134,23 @@ impl ScriptThread {
                 ));
             return;
         };
+        // Dispatch discrete input at the rendering checkpoint of this batch.
+        // A timer here costs an extra OS wakeup, particularly on Windows.
+        // Continuous pointer motion and wheels still coalesce at frame cadence.
+        if matches!(
+            event.event.event,
+            InputEvent::MouseButton(_) |
+                InputEvent::Keyboard(_) |
+                InputEvent::Ime(_) |
+                InputEvent::EditingAction(_) |
+                InputEvent::Touch(TouchEvent {
+                    event_type: TouchEventType::Down | TouchEventType::Up | TouchEventType::Cancel,
+                    ..
+                })
+        ) && document.is_fully_active()
+        {
+            self.set_needs_rendering_update();
+        }
         document.event_handler().note_pending_input_event(event);
     }
 

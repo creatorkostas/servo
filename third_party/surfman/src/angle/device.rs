@@ -65,7 +65,9 @@ pub struct Device {
     pub(crate) egl_display: EGLDisplay,
     pub(crate) d3d11_device: ComPtr<ID3D11Device>,
     pub(crate) d3d_driver_type: D3D_DRIVER_TYPE,
-    pub(crate) display_is_owned: bool,
+    // Only the creator owns both the display and the external ANGLE device.
+    // eglTerminate alone leaves the device holding a D3D11 reference.
+    owned_egl_device: EGLDeviceEXT,
 }
 
 pub(crate) enum VendorPreference {
@@ -239,7 +241,7 @@ impl Device {
                     egl_display,
                     d3d11_device,
                     d3d_driver_type,
-                    display_is_owned: true,
+                    owned_egl_device: egl_device,
                 })
             })
         }
@@ -252,7 +254,7 @@ impl Device {
                 egl_display: native_device.egl_display,
                 d3d11_device: ComPtr::from_raw(native_device.d3d11_device),
                 d3d_driver_type: native_device.d3d_driver_type,
-                display_is_owned: false,
+                owned_egl_device: EGL_NO_DEVICE_EXT,
             })
         }
     }
@@ -291,7 +293,7 @@ impl Device {
                 egl_display: egl_display,
                 d3d11_device: ComPtr::from_raw(d3d11_device),
                 d3d_driver_type: D3D_DRIVER_TYPE_UNKNOWN,
-                display_is_owned: false,
+                owned_egl_device: EGL_NO_DEVICE_EXT,
             })
         }
     }
@@ -1181,12 +1183,16 @@ impl Device {
 impl Drop for Device {
     fn drop(&mut self) {
         unsafe {
-            if self.display_is_owned {
+            if self.owned_egl_device != EGL_NO_DEVICE_EXT {
                 EGL_FUNCTIONS.with(|egl| {
                     let result = egl.Terminate(self.egl_display);
                     assert_ne!(result, egl::FALSE);
                     self.egl_display = egl::NO_DISPLAY;
-                })
+                });
+                if let Some(release) = EGL_EXTENSION_FUNCTIONS.ReleaseDeviceANGLE {
+                    let result = release(self.owned_egl_device);
+                    debug_assert_ne!(result, egl::FALSE);
+                }
             }
         }
     }

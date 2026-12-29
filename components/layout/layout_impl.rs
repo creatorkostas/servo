@@ -90,7 +90,7 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
-use crate::context::{AnimatedChanges, CachedImageOrError, ImageResolver, LayoutContext};
+use crate::context::{AnimatedChanges, ImageResolver, LayoutContext, ResolvedImageCache};
 use crate::display_list::{
     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
 };
@@ -226,7 +226,7 @@ pub struct LayoutThread {
     // A cache that maps image resources specified in CSS (e.g as the `url()` value
     // for `background-image` or `content` properties) to either the final resolved
     // image data, or an error if the image cache failed to load/decode the image.
-    resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
+    resolved_images_cache: Arc<RwLock<ResolvedImageCache>>,
 
     /// The executors for paint worklets.
     registered_painters: RegisteredPaintersImpl,
@@ -1843,6 +1843,7 @@ impl LayoutThread {
             &stacking_context_tree.paint_info,
             built_display_list,
         );
+        self.resolved_images_cache.write().finish_display_list();
 
         let (keys, instance_keys) = self
             .font_context

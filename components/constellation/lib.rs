@@ -17,6 +17,7 @@ mod embedder;
 mod event_loop;
 mod logging;
 mod pipeline;
+mod private_storage;
 #[cfg(feature = "multiprocess")]
 mod process_manager;
 #[cfg(feature = "multiprocess")]
@@ -31,5 +32,6 @@ pub use crate::event_loop::EventLoop;
 #[cfg(feature = "multiprocess")]
 pub use crate::event_loop::NewScriptEventLoopProcessInfo;
 pub use crate::logging::{FromEmbedderLogger, FromScriptLogger};
+pub use crate::private_storage::PrivateStorage;
 #[cfg(feature = "multiprocess")]
 pub use crate::sandboxing::{UnprivilegedContent, content_process_sandbox_profile};

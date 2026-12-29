@@ -188,27 +188,36 @@ impl ReadRequest {
                         .extend_from_slice(array.as_slice_safe(cx.no_gc()).unwrap_or(&[]));
                 }
 
-                // Step 3. Read-loop given reader, bytes, successSteps, and failureSteps.
-                // Spec note: Avoid direct recursion; queue into a microtask.
-                // Resolving the promise will queue a microtask to call into the native handler.
-                let tick = Promise::new(cx, &global);
-                tick.resolve_native(cx, &());
-
-                let handler = PromiseNativeHandler::new(
-                    cx,
-                    &global,
-                    Some(Box::new(ContinueReadMicrotask {
-                        reader: Dom::from_ref(reader),
-                        request: self.clone(),
-                    })),
-                    None,
-                );
-
-                let mut realm = enter_auto_realm(cx, &*global);
-                let cx = &mut realm.current_realm();
-                tick.append_native_handler(cx, &handler);
+                self.continue_read_loop(cx, reader, &global);
             },
         }
+    }
+
+    fn continue_read_loop(
+        &self,
+        cx: &mut js::context::JSContext,
+        reader: &ReadableStreamDefaultReader,
+        global: &GlobalScope,
+    ) {
+        // Step 3. Read-loop given reader, bytes, successSteps, and failureSteps.
+        // Spec note: Avoid direct recursion; queue into a microtask.
+        // Resolving the promise will queue a microtask to call into the native handler.
+        let tick = Promise::new(cx, global);
+        tick.resolve_native(cx, &());
+
+        let handler = PromiseNativeHandler::new(
+            cx,
+            global,
+            Some(Box::new(ContinueReadMicrotask {
+                reader: Dom::from_ref(reader),
+                request: self.clone(),
+            })),
+            None,
+        );
+
+        let mut realm = enter_auto_realm(cx, global);
+        let cx = &mut realm.current_realm();
+        tick.append_native_handler(cx, &handler);
     }
 
     /// <https://streams.spec.whatwg.org/#read-request-close-steps>
@@ -440,6 +449,28 @@ impl ReadableStreamDefaultReader {
         self.read_requests
             .borrow_mut()
             .push_back(read_request.clone());
+    }
+
+    /// Only the internal read loop consumes bytes without exposing a JS view.
+    /// Keep the same microtask boundary as ReadRequest::chunk_steps.
+    pub(crate) fn consume_native_chunk(
+        &self,
+        cx: &mut js::context::JSContext,
+        chunk: &[u8],
+    ) -> bool {
+        if !matches!(
+            self.read_requests.borrow().front(),
+            Some(ReadRequest::ReadLoop { .. })
+        ) {
+            return false;
+        }
+        rooted!(&in(cx) let request = self.remove_read_request());
+        let ReadRequest::ReadLoop { bytes, .. } = &*request else {
+            unreachable!()
+        };
+        bytes.borrow_mut().extend_from_slice(chunk);
+        request.continue_read_loop(cx, self, &self.global());
+        true
     }
 
     /// <https://streams.spec.whatwg.org/#readable-stream-get-num-read-requests>

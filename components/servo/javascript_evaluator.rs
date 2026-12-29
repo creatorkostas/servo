@@ -9,14 +9,12 @@ use servo_constellation_traits::EmbedderToConstellationMessage;
 
 use crate::proxies::ConstellationProxy;
 
-struct PendingEvaluation {
-    callback: Box<dyn FnOnce(Result<JSValue, JavaScriptEvaluationError>)>,
-}
+type EvaluationCallback = Box<dyn FnOnce(Result<JSValue, JavaScriptEvaluationError>)>;
 
 pub(crate) struct JavaScriptEvaluator {
     current_id: JavaScriptEvaluationId,
     constellation_proxy: ConstellationProxy,
-    pending_evaluations: FxHashMap<JavaScriptEvaluationId, PendingEvaluation>,
+    pending_evaluations: FxHashMap<JavaScriptEvaluationId, EvaluationCallback>,
 }
 
 impl JavaScriptEvaluator {
@@ -37,7 +35,7 @@ impl JavaScriptEvaluator {
         &mut self,
         webview_id: WebViewId,
         script: String,
-        callback: Box<dyn FnOnce(Result<JSValue, JavaScriptEvaluationError>)>,
+        callback: EvaluationCallback,
     ) {
         let evaluation_id = self.generate_id();
         self.constellation_proxy
@@ -46,19 +44,15 @@ impl JavaScriptEvaluator {
                 evaluation_id,
                 script,
             ));
-        self.pending_evaluations
-            .insert(evaluation_id, PendingEvaluation { callback });
+        self.pending_evaluations.insert(evaluation_id, callback);
     }
 
-    pub(crate) fn finish_evaluation(
+    pub(crate) fn take_callback(
         &mut self,
         evaluation_id: JavaScriptEvaluationId,
-        result: Result<JSValue, JavaScriptEvaluationError>,
-    ) {
-        (self
-            .pending_evaluations
+    ) -> EvaluationCallback {
+        self.pending_evaluations
             .remove(&evaluation_id)
             .expect("Received request to finish unknown JavaScript evaluation.")
-            .callback)(result)
     }
 }

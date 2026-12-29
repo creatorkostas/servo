@@ -5,13 +5,13 @@
 use std::cell::Cell;
 
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use script_bindings::reflector::reflect_dom_object;
 use script_bindings::root::Dom;
 use servo_media::player::PlayerError;
 use stylo_atoms::Atom;
 
-use crate::dom::bindings::buffer_source::get_buffer_source_copy;
+use crate::dom::bindings::buffer_source::get_buffer_source_slice;
 use crate::dom::bindings::codegen::Bindings::MediaSourceBinding::ReadyState;
 use crate::dom::bindings::codegen::Bindings::SourceBufferBinding::{
     AppendMode, SourceBufferMethods,
@@ -254,14 +254,16 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
     }
 
     /// <https://w3c.github.io/media-source/#dom-sourcebuffer-appendbuffer>
-    fn AppendBuffer(&self, data: ArrayBufferViewOrArrayBuffer) -> ErrorResult {
+    fn AppendBuffer(&self, no_gc: &NoGC, data: ArrayBufferViewOrArrayBuffer) -> ErrorResult {
         self.backend()?;
         if self.media_source.element_has_error() {
             return Err(Error::InvalidState(Some("The media element failed".into())));
         }
+        // The backend consumes the slice during append. Only the operation ID
+        // survives the call, so there is no need to copy each media segment.
         let operation = self
             .prepare_change()?
-            .append(self.id, &get_buffer_source_copy((&data).into()))
+            .append(self.id, get_buffer_source_slice(&data, no_gc))
             .map_err(engine_error)?;
         self.start(Update::Append(operation));
         Ok(())

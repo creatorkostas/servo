@@ -1,3 +1,11 @@
+# Servo for SearchIt
+
+This repository contains the Windows engine fork used by [SearchIt](https://github.com/creatorkostas/SearchIt). It is based on [upstream Servo](https://github.com/servo/servo) v0.9.0. SearchIt pins a specific revision of this fork as a Git submodule.
+
+To run it in SearchIt, start with the [Windows build instructions](https://github.com/creatorkostas/SearchIt#run), then follow the [Servo setup](https://github.com/creatorkostas/SearchIt#servo-the-second-engine). Report SearchIt integration issues in [SearchIt](https://github.com/creatorkostas/SearchIt/issues).
+
+The upstream project documentation follows.
+
 # The Servo Parallel Browser Engine Project
 
 Servo is a prototype web browser engine written in the

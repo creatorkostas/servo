@@ -296,7 +296,7 @@ pub enum HttpCacheAssignment {
 /// to modify the cached entries. This is ok because `CachedResource` are cheap to clone
 pub struct HttpCache {
     /// cached responses.
-    entries: QuickCache,
+    entries: StdArc<QuickCache>,
     disk_cache: Option<std::sync::Arc<DiskCache>>,
 }
 
@@ -335,7 +335,7 @@ impl HttpCache {
         );
 
         Self {
-            entries: memory_cache,
+            entries: StdArc::new(memory_cache),
             disk_cache,
         }
     }
@@ -1066,14 +1066,35 @@ impl HttpCache {
         }
         drop(lock);
 
-        // The response is complete now. Keep it for the next start, unless it came from here.
+        // Keep small, frequently reused resources hot. For large completed
+        // responses let SQLite own the cached copy once the write succeeds.
         if let Some(disk_cache) = &self.disk_cache &&
             request.method == Method::GET &&
-            !actual_response.is_network_error() &&
-            !matches!(actual_response.cache_state, CacheState::Local)
+            !actual_response.is_network_error()
         {
+            let entries = self.entries.clone();
             let disk_cache = disk_cache.clone();
-            spawn_task(async move { disk_cache.store(entry_key, cached_resources).await });
+            let local = matches!(actual_response.cache_state, CacheState::Local);
+            let body = actual_response.body.clone();
+            spawn_task(async move {
+                if !local && !disk_cache.store(entry_key.clone(), cached_resources.clone()).await {
+                    return;
+                }
+                entries.remove_if(&entry_key, |current| {
+                    // A concurrent fetch can change the entry during the write.
+                    // Never drop a replacement, a variant or an in-flight load.
+                    if !StdArc::ptr_eq(current, &cached_resources) ||
+                        StdArc::strong_count(current) != 2
+                    {
+                        return false;
+                    }
+                    let Ok(resources) = current.try_read() else { return false };
+                    let [resource] = resources.as_slice() else { return false };
+                    Arc::ptr_eq(&resource.body, &body) &&
+                        !resource.revalidating.load(Ordering::Acquire) &&
+                        matches!(&*body.lock(), ResponseBody::Done(data) if data.len() >= 256 * 1024)
+                });
+            });
         }
     }
 
@@ -1195,6 +1216,18 @@ pub enum CachedResourcesOrGuard<'a> {
     Guard(QuickCachePlaceholderGuard<'a>),
 }
 
+/// Media Foundation keeps its own seek window. Never store an empty cache
+/// entry when the loader streams these requests directly to their consumer.
+pub(crate) fn streams_media(request: &Request) -> bool {
+    use net_traits::request::Destination;
+    if matches!(request.destination, Destination::Video | Destination::Audio) {
+        return true;
+    }
+    let url = request.url();
+    url.path() == "/videoplayback" &&
+        url.host_str().is_some_and(|h| h == "googlevideo.com" || h.ends_with(".googlevideo.com"))
+}
+
 impl<'a> CachedResourcesOrGuard<'a> {
     /// Insert into the cache according to http spec
     pub fn insert(self, request: &Request, response: &Response) {
@@ -1204,6 +1237,9 @@ impl<'a> CachedResourcesOrGuard<'a> {
 
         if request.method != Method::GET {
             // Only Get requests are cached.
+            return;
+        }
+        if streams_media(request) {
             return;
         }
         if request.headers.contains_key(header::AUTHORIZATION) {

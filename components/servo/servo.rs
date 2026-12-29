@@ -82,6 +82,7 @@ use servo_constellation::UnprivilegedContent;
 use servo_constellation::content_process_sandbox_profile;
 use servo_constellation::{
     Constellation, ConstellationToEmbedderMsg, FromEmbedderLogger, InitialConstellationState,
+    PrivateStorage,
 };
 #[cfg(feature = "multiprocess")]
 use servo_constellation::{FromScriptLogger, NewScriptEventLoopProcessInfo};
@@ -94,7 +95,7 @@ use servo_geometry::{
 use servo_media::ServoMedia;
 use servo_media::player::context::GlContext;
 use servo_wakelock::DefaultWakeLockDelegate;
-use storage::new_storage_threads;
+use storage::new_storage_thread_group;
 use storage_traits::StorageThreads;
 #[cfg(feature = "multiprocess")]
 use style::global_style_data::StyleThreadPool;
@@ -907,9 +908,12 @@ impl ServoInner {
                 }
             },
             ConstellationToEmbedderMsg::FinishJavaScriptEvaluation(evaluation_id, result) => {
-                self.javascript_evaluator
+                // Embedder callbacks can immediately evaluate more JavaScript.
+                // Release the mutable borrow before calling back into the WebView.
+                let callback = self.javascript_evaluator
                     .borrow_mut()
-                    .finish_evaluation(evaluation_id, result);
+                    .take_callback(evaluation_id);
+                callback(result);
             },
             ConstellationToEmbedderMsg::InputEventsHandled(webview_id, event_outcomes) => {
                 let webview = self.get_webview_handle(webview_id);
@@ -1103,11 +1107,20 @@ impl Servo {
                 protocols.clone(),
             );
 
-        let (private_storage_threads, public_storage_threads) = new_storage_threads(
+        let public_storage_threads = new_storage_thread_group(
             mem_profiler_chan.clone(),
             opts.config_dir.clone(),
             opts.temporary_storage,
+            "public",
         );
+        let private_storage_threads = {
+            let profiler = mem_profiler_chan.clone();
+            let config_dir = opts.config_dir.clone();
+            let temporary = opts.temporary_storage;
+            PrivateStorage::new(move || {
+                new_storage_thread_group(profiler, config_dir, temporary, "private")
+            })
+        };
 
         create_constellation(
             embedder_to_constellation_receiver,
@@ -1349,7 +1362,7 @@ fn create_constellation(
     private_resource_threads: ResourceThreads,
     async_runtime: Box<dyn net_traits::AsyncRuntime>,
     public_storage_threads: StorageThreads,
-    private_storage_threads: StorageThreads,
+    private_storage_threads: PrivateStorage,
 ) {
     // Global configuration options, parsed from the command line.
     let opts = opts::get();

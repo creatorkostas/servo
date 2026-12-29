@@ -24,7 +24,7 @@ use crate::dom::html::htmlelement::{HTMLElement, PopoverState};
 use crate::dom::html::htmlslotelement::SlottableData;
 use crate::dom::html::internals::elementinternals::ElementInternals;
 use crate::dom::intersectionobserver::IntersectionObserverRegistration;
-use crate::dom::mutationobserver::RegisteredObserver;
+use crate::dom::mutationobserver::ObserverList;
 use crate::dom::nodelist::NodeList;
 use crate::dom::range::Range;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
@@ -42,7 +42,8 @@ pub(crate) struct NodeRareData {
     /// if it is a ShadowRoot.
     pub(crate) containing_shadow_root: Option<Dom<ShadowRoot>>,
     /// Registered observers for this node.
-    pub(crate) mutation_observers: Vec<RegisteredObserver>,
+    #[conditional_malloc_size_of]
+    pub(crate) mutation_observers: Option<Rc<ObserverList>>,
     /// Lazily-generated Unique Id for this node.
     #[no_trace]
     pub(crate) unique_id: Option<Uuid>,
@@ -91,9 +92,6 @@ pub(crate) struct ElementRareData {
     pub(crate) registered_intersection_observers: Vec<IntersectionObserverRegistration>,
     pub(crate) cryptographic_nonce: String,
 
-    /// <https://drafts.csswg.org/css-shadow-parts/#element-forwarded-part-name-list>
-    pub(crate) forwarded_part_names: Vec<(String, String)>,
-
     /// <https://drafts.csswg.org/css-shadow-parts/#dom-element-part>
     pub(crate) part: MutNullableDom<DOMTokenList>,
 
@@ -136,5 +134,5 @@ pub(crate) struct ElementRareData {
     /// > Its reflected target has an explicitly set attr-element, which is a weak reference to an
     /// > element or null. It is initially null.
     pub(crate) explicitly_set_attr_elements:
-        HashMapTracedValues<LocalName, Dom<Element>, FxBuildHasher>,
+        Option<Box<HashMapTracedValues<LocalName, Dom<Element>, FxBuildHasher>>>,
 }

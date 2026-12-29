@@ -21,8 +21,8 @@ use windows::core::{
 use crate::{Com, backend_error, ranges};
 
 /// Bytes a page may keep in one source buffer.
-const VIDEO_QUOTA: f64 = (150 << 20) as f64;
-const AUDIO_QUOTA: f64 = (12 << 20) as f64;
+const VIDEO_QUOTA: f64 = (64 << 20) as f64;
+const AUDIO_QUOTA: f64 = (8 << 20) as f64;
 
 struct Buffer {
     buffer: IMFSourceBuffer,

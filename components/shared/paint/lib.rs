@@ -653,6 +653,8 @@ impl WebRenderExternalImageIdManager {
 
 /// WebRender External Image Handler implementation.
 pub struct WebRenderExternalImageHandlers {
+    #[cfg(windows)]
+    pub d3d_video: Option<Box<dyn WebRenderExternalImageApi>>,
     /// WebGL handler.
     webgl_handler: Option<Box<dyn WebRenderExternalImageApi>>,
     /// Media player handler.
@@ -668,6 +670,8 @@ pub struct WebRenderExternalImageHandlers {
 impl WebRenderExternalImageHandlers {
     pub fn new(id_manager: WebRenderExternalImageIdManager) -> Self {
         Self {
+            #[cfg(windows)]
+            d3d_video: None,
             webgl_handler: Default::default(),
             media_handler: Default::default(),
             webgpu_handler: Default::default(),
@@ -703,6 +707,18 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
         _channel_index: u8,
         _is_composited: bool,
     ) -> ExternalImage<'_> {
+        #[cfg(windows)]
+        if key.0 & D3D_VIDEO_ID_BIT != 0 {
+            let (source, size) = match &mut self.d3d_video {
+                Some(handler) => handler.lock(key.0),
+                None => (ExternalImageSource::Invalid, UntypedSize2D::zero()),
+            };
+            // A Direct3D texture starts at its top left, unlike a GL framebuffer.
+            return ExternalImage {
+                uv: TexelRect::new(0.0, 0.0, size.width as f32, size.height as f32),
+                source,
+            };
+        }
         let handler_type = self
             .id_manager()
             .get(&key)
@@ -743,6 +759,13 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
     /// Unlock the external image. The WR should not read the image
     /// content after this call.
     fn unlock(&mut self, key: ExternalImageId, _channel_index: u8) {
+        #[cfg(windows)]
+        if key.0 & D3D_VIDEO_ID_BIT != 0 {
+            if let Some(handler) = &mut self.d3d_video {
+                handler.unlock(key.0);
+            }
+            return;
+        }
         let handler_type = self
             .id_manager()
             .get(&key)
@@ -756,6 +779,11 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
         };
     }
 }
+
+/// Process-local video slots have their own lifetime and may disappear
+/// before WebRender retires the last display list referring to the slot.
+#[cfg(windows)]
+pub const D3D_VIDEO_ID_BIT: u64 = 1 << 63;
 
 #[derive(Deserialize, Serialize)]
 /// Serializable image updates that must be performed by WebRender.

@@ -707,7 +707,7 @@ pub(crate) fn consume_body<T: BodyMixin + DomObject>(
         None => {
             // If object’s body is null, then run successSteps with an empty byte sequence.
             let mime_type = object.get_mime_type(cx);
-            resolve_result_promise(cx, body_type, &promise, mime_type, &[]);
+            resolve_result_promise(cx, body_type, &promise, mime_type, Vec::new());
             return promise;
         },
     };
@@ -763,7 +763,7 @@ pub(crate) fn consume_body<T: BodyMixin + DomObject>(
     reader.read_all_bytes(
         cx,
         Rc::new(move |cx, bytes| {
-            resolve_result_promise(cx, body_type, &success_promise, mime_type.clone(), &bytes);
+            resolve_result_promise(cx, body_type, &success_promise, mime_type.clone(), bytes);
         }),
         Rc::new(move |cx, v| {
             error_promise.reject(cx, v);
@@ -780,7 +780,7 @@ fn resolve_result_promise(
     body_type: BodyType,
     promise: &Promise,
     mime_type: Vec<u8>,
-    body: &[u8],
+    body: Vec<u8>,
 ) {
     let pkg_data_results = run_package_data_algorithm(cx, body, body_type, mime_type);
 
@@ -805,7 +805,7 @@ fn resolve_result_promise(
 /// <https://fetch.spec.whatwg.org/#concept-body-consume-body>.
 fn run_package_data_algorithm(
     cx: &mut js::context::JSContext,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     body_type: BodyType,
     mime_type: Vec<u8>,
 ) -> Fallible<FetchedData> {
@@ -814,26 +814,24 @@ fn run_package_data_algorithm(
     let global = GlobalScope::from_current_realm(&mut realm);
     match body_type {
         BodyType::Text => run_text_data_algorithm(bytes),
-        BodyType::Json => run_json_data_algorithm(cx, bytes),
-        BodyType::Blob => run_blob_data_algorithm(cx, &global, bytes.to_vec(), mime),
-        BodyType::FormData => run_form_data_algorithm(cx, &global, bytes, mime),
-        BodyType::ArrayBuffer => run_array_buffer_data_algorithm(cx, bytes),
-        BodyType::Bytes => run_bytes_data_algorithm(cx, bytes),
+        BodyType::Json => run_json_data_algorithm(cx, &bytes),
+        BodyType::Blob => run_blob_data_algorithm(cx, &global, bytes, mime),
+        BodyType::FormData => run_form_data_algorithm(cx, &global, &bytes, mime),
+        BodyType::ArrayBuffer => run_array_buffer_data_algorithm(cx, &bytes),
+        BodyType::Bytes => run_bytes_data_algorithm(cx, &bytes),
     }
 }
 
 /// <https://fetch.spec.whatwg.org/#ref-for-concept-body-consume-body%E2%91%A4>
-fn run_text_data_algorithm(bytes: &[u8]) -> Fallible<FetchedData> {
+fn run_text_data_algorithm(mut bytes: Vec<u8>) -> Fallible<FetchedData> {
     // This implements the Encoding standard's "decode UTF-8", which removes the
     // BOM if present.
-    let no_bom_bytes = if bytes.starts_with(b"\xEF\xBB\xBF") {
-        &bytes[3..]
-    } else {
-        bytes
-    };
-    Ok(FetchedData::Text(
-        String::from_utf8_lossy(no_bom_bytes).into_owned(),
-    ))
+    if bytes.starts_with(b"\xEF\xBB\xBF") {
+        bytes.drain(..3);
+    }
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    Ok(FetchedData::Text(text))
 }
 
 #[expect(unsafe_code)]

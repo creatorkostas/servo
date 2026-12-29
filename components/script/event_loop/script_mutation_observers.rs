@@ -31,6 +31,9 @@ pub(crate) struct ScriptMutationObservers {
 
 impl ScriptMutationObservers {
     pub(crate) fn add_mutation_observer(&self, observer: &MutationObserver) {
+        if observer.set_pending(true) {
+            return;
+        }
         self.mutation_observers
             .borrow_mut()
             .push(Dom::from_ref(observer));
@@ -44,6 +47,10 @@ impl ScriptMutationObservers {
         // Step 2. Let notifySet be a clone of the surrounding agent’s pending mutation observers.
         // Step 3. Empty the surrounding agent’s pending mutation observers.
         let notify_list = self.take_mutation_observers();
+        // Clear membership for the whole batch before any reentrant callback.
+        for observer in &notify_list {
+            observer.set_pending(false);
+        }
 
         // Step 4. Let signalSet be a clone of the surrounding agent’s signal slots.
         // Step 5. Empty the surrounding agent’s signal slots.

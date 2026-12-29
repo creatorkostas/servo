@@ -2428,7 +2428,17 @@ async fn http_network_fetch(
     }
     .min(pref!(network_max_content_length) as usize);
     let _ = done_sender.send(Data::ContentLength(prealloc_size));
-    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
+    // The done channel delivers each chunk. Integrity checks and DevTools
+    // still need the complete body even when the cache won't store it.
+    // A preload needs a replayable body for the eventual consumer.
+    let stream_only = request.preload_id.is_none() &&
+        request.method == Method::GET &&
+        request.integrity_metadata.is_empty() &&
+        crate::http_cache::streams_media(request);
+    #[cfg(feature = "devtools")]
+    let stream_only = stream_only && devtools_chan.is_none();
+    let capacity = if stream_only { 0 } else { prealloc_size };
+    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(capacity));
     let response_body2 = response_body.clone();
     let aborted = response.aborted.clone();
 
@@ -2445,7 +2455,9 @@ async fn http_network_fetch(
                     )));
                 }
                 if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
-                    body.extend_from_slice(&chunk);
+                    if !stream_only {
+                        body.extend_from_slice(&chunk);
+                    }
                     let _ = done_sender.send(Data::Payload(chunk));
                 }
                 future::ready(Ok(response_body_accumulator))

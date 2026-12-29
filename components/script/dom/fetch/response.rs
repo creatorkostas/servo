@@ -546,7 +546,7 @@ impl Response {
 
     pub(crate) fn stream_chunk(&self, cx: &mut js::context::JSContext, chunk: Bytes) {
         if let Some(body) = self.fetch_body_stream.get() {
-            body.enqueue_native(cx, chunk.to_vec());
+            body.enqueue_native(cx, chunk.as_ref());
         }
     }
 

@@ -32,7 +32,7 @@ use js::rust::{
 };
 
 use crate::conversions::jsid_to_string;
-use crate::proxyhandler::{is_accessor_descriptor, set_property_descriptor};
+use crate::proxyhandler::{ProxyHandlerExtra, is_accessor_descriptor, set_property_descriptor};
 use crate::utils::get_array_index_from_id;
 
 // Adapted from https://searchfox.org/firefox-main/rev/c681e91369f59d0efae43bdc465872b855e8b269/dom/bindings/ObservableArrayProxyHandler.cpp
@@ -87,10 +87,8 @@ static PROXY_TRAPS: ProxyTraps = ProxyTraps {
 
 /// # Safety
 /// config must outlive the proxy handler.
-pub unsafe fn create_proxy_handler(
-    config: *const ObservableArrayProxyHandlerConfig,
-) -> *const c_void {
-    unsafe { CreateForwardingProxyHandler(&PROXY_TRAPS, config as *const c_void) }
+pub(crate) unsafe fn create_proxy_handler(config: &'static ProxyHandlerExtra) -> *const c_void {
+    unsafe { CreateForwardingProxyHandler(&PROXY_TRAPS, ptr::from_ref(config).cast()) }
 }
 
 /// # Safety
@@ -188,7 +186,11 @@ pub fn set_length(cx: &mut JSContext, proxy: HandleObject, length: u32) -> bool 
 
 fn config_for_proxy(proxy: HandleObject) -> &'static ObservableArrayProxyHandlerConfig {
     let extra = unsafe { GetProxyHandlerExtra(proxy.get()) };
-    unsafe { &*(extra as *const ObservableArrayProxyHandlerConfig) }
+    let extra = unsafe { &*extra.cast::<ProxyHandlerExtra>() };
+    let ProxyHandlerExtra::ObservableArray(config) = extra else {
+        unreachable!("observable array proxy requires an array handler");
+    };
+    config
 }
 
 fn is_length_id(cx: &JSContext, id: HandleId) -> bool {

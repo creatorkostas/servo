@@ -32,6 +32,7 @@ use crate::error::{Error, Fallible};
 use crate::inheritance::Castable;
 use crate::js::JS_GetProperty;
 use crate::num::Finite;
+use crate::proxyhandler::ProxyHandlerExtra;
 use crate::reflector::{DomObject, Reflector};
 use crate::root::{Dom, DomRoot};
 use crate::str::{ByteString, DOMString, USVString};
@@ -223,13 +224,9 @@ pub unsafe fn get_dom_class(obj: *mut JSObject) -> Result<&'static DOMClass, ()>
             let domjsclass: *const DOMJSClass = clasp as *const DOMJSClass;
             return Ok(&(*domjsclass).dom_class);
         }
-        if is_dom_proxy(obj) {
+        if let Some(dom_class) = dom_proxy_class(obj) {
             trace!("proxy dom object");
-            let dom_class: *const DOMClass = GetProxyHandlerExtra(obj) as *const DOMClass;
-            if dom_class.is_null() {
-                return Err(());
-            }
-            return Ok(&*dom_class);
+            return Ok(dom_class);
         }
     }
     trace!("not a dom object");
@@ -241,9 +238,21 @@ pub unsafe fn get_dom_class(obj: *mut JSObject) -> Result<&'static DOMClass, ()>
 /// # Safety
 /// obj must point to a valid, non-null JS object.
 pub unsafe fn is_dom_proxy(obj: *mut JSObject) -> bool {
+    unsafe { dom_proxy_class(obj).is_some() }
+}
+
+unsafe fn dom_proxy_class(obj: *mut JSObject) -> Option<&'static DOMClass> {
     unsafe {
         let clasp = get_object_class(obj);
-        ((*clasp).flags & js::JSCLASS_IS_PROXY) != 0 && IsProxyHandlerFamily(obj)
+        if ((*clasp).flags & js::JSCLASS_IS_PROXY) == 0 || !IsProxyHandlerFamily(obj) {
+            return None;
+        }
+        // The window named-properties handler has no extra. Observable arrays
+        // store an owner in slot zero, not a reflected instance of a DOM class.
+        match GetProxyHandlerExtra(obj).cast::<ProxyHandlerExtra>().as_ref()? {
+            ProxyHandlerExtra::Dom(class) => Some(*class),
+            ProxyHandlerExtra::ObservableArray(_) => None,
+        }
     }
 }
 

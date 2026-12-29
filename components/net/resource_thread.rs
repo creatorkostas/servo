@@ -628,6 +628,18 @@ impl ResourceChannelManager {
                     history_states.remove(&history_state);
                 }
             },
+            CoreResourceMsg::ReleasePreloads(ids) => {
+                let mut entries = self.resource_manager.preloaded_resources.lock().unwrap();
+                for id in ids {
+                    // A fetch may already be waiting for this response.
+                    if entries
+                        .get(&id)
+                        .is_some_and(|entry| entry.on_response_available.is_none())
+                    {
+                        entries.remove(&id);
+                    }
+                }
+            },
             CoreResourceMsg::GetCacheEntries(sender) => {
                 sender.send_or_ignore(http_state.http_cache.cache_entry_descriptors());
             },
@@ -761,7 +773,12 @@ impl CoreResourceManager {
         // Step 11.5. If entry's on response available is null, then set entry's response to response;
         // otherwise call entry's on response available given response.
         if let Some(entry) = preloaded_resources.get_mut(&preload_id) {
+            let has_consumer = entry.on_response_available.is_some();
             entry.with_response(response);
+            if has_consumer {
+                // The receiver now owns the response, even if its fetch is cancelled.
+                preloaded_resources.remove(&preload_id);
+            }
         }
     }
 

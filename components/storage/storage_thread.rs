@@ -17,7 +17,7 @@ use crate::{
     WebStorageThreadFactory,
 };
 
-fn new_storage_thread_group(
+pub fn new_storage_thread_group(
     mem_profiler_chan: MemProfilerChan,
     config_dir: Option<PathBuf>,
     temporary_storage: bool,

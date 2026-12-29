@@ -2863,6 +2863,9 @@ impl Element {
 
     /// <https://html.spec.whatwg.org/multipage/#nonce-attributes>
     pub(crate) fn update_nonce_internal_slot(&self, nonce: String, no_gc: &NoGC) {
+        if nonce.is_empty() && self.rare_data().is_none() {
+            return;
+        }
         self.ensure_rare_data(no_gc).cryptographic_nonce = nonce;
     }
 
@@ -3293,6 +3296,7 @@ impl Element {
         self.rare_data()
             .as_ref()?
             .explicitly_set_attr_elements
+            .as_ref()?
             .get(attr)
             .map(|element| element.as_rooted())
     }
@@ -3361,9 +3365,7 @@ impl Element {
         // Step 1. If the given value is null:
         let Some(value) = value else {
             // Step 1.1. Set this's explicitly set attr-element to null.
-            self.ensure_rare_data(cx.no_gc())
-                .explicitly_set_attr_elements
-                .remove(attr);
+            self.clear_explicit_attr_element(attr);
 
             // Step 1.2. Run this's delete the content attribute.
             self.remove_attribute(cx, &ns!(), attr);
@@ -3380,7 +3382,19 @@ impl Element {
         // FIXME: weak reference
         self.ensure_rare_data(cx.no_gc())
             .explicitly_set_attr_elements
+            .get_or_insert_with(Box::default)
             .insert(attr.clone(), Dom::from_ref(value));
+    }
+
+    fn clear_explicit_attr_element(&self, attr: &LocalName) {
+        if let Some(data) = self.rare_data_mut().as_mut() &&
+            let Some(elements) = data.explicitly_set_attr_elements.as_mut()
+        {
+            elements.remove(attr);
+            if elements.is_empty() {
+                data.explicitly_set_attr_elements = None;
+            }
+        }
     }
 }
 
@@ -5428,12 +5442,8 @@ impl VirtualMethods for Element {
         // <https://html.spec.whatwg.org/multipage/#dom-trees:explicitly-set-attr-element>
         // 1. If namespace is not null, then return.
         // 4. If element has an explicitly set localName-element, then set it to null.
-        if *attr.namespace() == ns!() &&
-            let Some(rare_data) = self.rare_data_mut().as_mut()
-        {
-            rare_data
-                .explicitly_set_attr_elements
-                .remove(attr.local_name());
+        if *attr.namespace() == ns!() {
+            self.clear_explicit_attr_element(attr.local_name());
         }
 
         let node = self.upcast::<Node>();

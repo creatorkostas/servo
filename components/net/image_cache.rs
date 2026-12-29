@@ -7,7 +7,7 @@ use std::cmp::min;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::{mem, thread_local};
 
 use embedder_traits::resources::ResourceBytes;
@@ -35,6 +35,7 @@ use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_base::threadpool::ThreadPool;
 use servo_url::{ImmutableOrigin, ServoUrl};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use webrender_api::ImageKey as WebRenderImageKey;
 use webrender_api::units::DeviceIntSize;
@@ -96,12 +97,78 @@ fn parse_svg_document_in_memory(
         .map_err(|_| "Not a valid SVG document")
 }
 
+/// Only immutable pixels are shared. Each load still gets its own WebRender
+/// key, timing, listeners and lifetime. Weak references never pin a bitmap.
+struct SharedBitmap {
+    pixels: Weak<Vec<u8>>,
+    metadata: ImageMetadata,
+    format: PixelFormat,
+    frame: ImageFrame,
+    is_opaque: bool,
+}
+
+type BitmapCache = quick_cache::sync::Cache<
+    (ImmutableOrigin, [u8; 32]),
+    Arc<Mutex<Option<SharedBitmap>>>,
+>;
+
+fn decode_raster(
+    bytes: &[u8],
+    cors: CorsStatus,
+    origin: ImmutableOrigin,
+    cache: &BitmapCache,
+) -> Option<RasterImage> {
+    // Work only on completed, readable responses. Never substitute by URL:
+    // a reload or a service worker may have supplied different bytes.
+    if cors != CorsStatus::Safe || !(1024..=2 * 1024 * 1024).contains(&bytes.len()) {
+        return load_from_memory(bytes, cors);
+    }
+
+    let key: (_, [u8; 32]) = (origin, Sha256::digest(bytes).into());
+    // Concurrent loads of the same image can share the first decode. No
+    // cache shard or document lock is held while the decoder runs.
+    let slot = cache
+        .get_or_insert_with(&key, || Ok::<_, ()>(Arc::default()))
+        .unwrap();
+    let mut entry = slot.lock();
+    if let Some(bitmap) = entry.as_ref() &&
+        let Some(pixels) = bitmap.pixels.upgrade()
+    {
+        return Some(RasterImage {
+            metadata: bitmap.metadata,
+            format: bitmap.format,
+            bytes: pixels,
+            frames: vec![bitmap.frame.clone()],
+            is_opaque: bitmap.is_opaque,
+            cors_status: cors,
+            id: None,
+            load_time: None,
+            loop_count: None,
+        });
+    }
+    let image = load_from_memory(bytes, cors)?;
+    if let [frame] = image.frames.as_slice() &&
+        image.loop_count.is_none()
+    {
+        *entry = Some(SharedBitmap {
+            pixels: Arc::downgrade(&image.bytes),
+            metadata: image.metadata,
+            format: image.format,
+            frame: frame.clone(),
+            is_opaque: image.is_opaque,
+        });
+    }
+    Some(image)
+}
+
 fn decode_bytes_sync(
     key: LoadKey,
     bytes: &[u8],
     cors: CorsStatus,
     content_type: Option<Mime>,
     usvg_options: Arc<usvg::Options>,
+    origin: ImmutableOrigin,
+    bitmaps: &BitmapCache,
 ) -> DecoderMsg {
     let is_svg_document = content_type.is_some_and(|content_type| {
         (
@@ -121,7 +188,7 @@ fn decode_bytes_sync(
                 })
             })
     } else {
-        load_from_memory(bytes, cors).map(DecodedImage::Raster)
+        decode_raster(bytes, cors, origin, bitmaps).map(DecodedImage::Raster)
     };
 
     DecoderMsg { key, image }
@@ -240,11 +307,26 @@ enum CacheResult<'a> {
 struct CompletedLoad {
     image_response: ImageResponse,
     id: PendingImageId,
+    /// Keep a small source only when it can replace a much larger bitmap.
+    source: Option<Box<RasterSource>>,
+}
+
+#[derive(MallocSizeOf)]
+struct RasterSource {
+    #[conditional_malloc_size_of]
+    bytes: Arc<Vec<u8>>,
+    final_url: ServoUrl,
+    cors: CorsStatus,
+    response_end: Option<CrossProcessInstant>,
 }
 
 impl CompletedLoad {
     fn new(image_response: ImageResponse, id: PendingImageId) -> CompletedLoad {
-        CompletedLoad { image_response, id }
+        CompletedLoad {
+            image_response,
+            id,
+            source: None,
+        }
     }
 }
 
@@ -287,14 +369,15 @@ impl ImageBytes {
     }
 
     fn mark_complete(&mut self) -> Arc<Vec<u8>> {
-        let mut bytes = {
+        let bytes = {
             let own_bytes = match *self {
                 ImageBytes::InProgress(ref mut bytes) => bytes,
                 ImageBytes::Complete(_) => panic!("attempted modification of complete image bytes"),
             };
             mem::take(own_bytes)
         };
-        bytes.shrink_to_fit();
+        // The compressed buffer only lives until decode completes. Avoid
+        // reallocating and copying it on the response thread just before use.
         let bytes = Arc::new(bytes);
         *self = ImageBytes::Complete(bytes.clone());
         bytes
@@ -501,6 +584,10 @@ struct ImageCacheStore {
 
     /// Images that have finished loading (successful or not)
     completed_loads: HashMap<ImageKey, CompletedLoad>,
+    /// A bounded amount of work per completed image, even on infinite feeds.
+    recent_rasters: VecDeque<ImageKey>,
+    older_rasters: VecDeque<ImageKey>,
+    source_bytes: usize,
 
     /// Vector (e.g. SVG) images that have been sucessfully loaded and parsed
     /// but are yet to be rasterized. Since the same SVG data can be used for
@@ -708,18 +795,71 @@ impl ImageCacheStore {
             LoadResult::FailedToLoadOrDecode => ImageResponse::FailedToLoadOrDecode,
         };
 
-        let completed_load = CompletedLoad::new(image_response.clone(), key);
-        self.completed_loads.insert(
-            (
-                pending_load.url,
-                pending_load.load_origin,
-                pending_load.cors_setting,
-            ),
-            completed_load,
+        let cache_key = (
+            pending_load.url,
+            pending_load.load_origin,
+            pending_load.cors_setting,
         );
+        let mut completed_load = CompletedLoad::new(image_response.clone(), key);
+        if let ImageResponse::Loaded(Image::Raster(image), final_url) = &image_response &&
+            let ImageBytes::Complete(bytes) = pending_load.bytes &&
+            matches!(cache_key.0.scheme(), "http" | "https" | "blob") &&
+            image.loop_count.is_none() &&
+            image.frames.len() == 1 &&
+            image.bytes.len() >= 128 * 1024 &&
+            bytes.capacity() <= image.bytes.len() / 8 &&
+            bytes.capacity() <= (16 * 1024 * 1024usize).saturating_sub(self.source_bytes)
+        {
+            self.source_bytes += bytes.capacity();
+            completed_load.source = Some(Box::new(RasterSource {
+                bytes,
+                final_url: final_url.clone(),
+                cors: image.cors_status,
+                response_end: pending_load.response_end,
+            }));
+            self.recent_rasters.push_back(cache_key.clone());
+        }
+        self.completed_loads.insert(cache_key, completed_load);
+        self.release_unused_rasters();
 
         for listener in pending_load.listeners {
             listener.respond(image_response.clone());
+        }
+    }
+
+    /// Keep a window of recent images hot for backtracking. Layout, DOM
+    /// elements, and pending deliveries all own strong references while using
+    /// a raster. Only retire a key once this cache is the sole owner.
+    fn release_unused_rasters(&mut self) {
+        if self.recent_rasters.len() > 12 &&
+            let Some(key) = self.recent_rasters.pop_front()
+        {
+            self.older_rasters.push_back(key);
+        }
+        let mut deletions = smallvec::SmallVec::new();
+        for _ in 0..self.older_rasters.len().min(4) {
+            let key = self.older_rasters.pop_front().unwrap();
+            let Some(load) = self.completed_loads.get_mut(&key) else {
+                continue;
+            };
+            let ImageResponse::Loaded(Image::Raster(image), _) = &load.image_response else {
+                continue;
+            };
+            if load.source.is_none() {
+                continue;
+            }
+            if Arc::strong_count(image) != 1 {
+                self.older_rasters.push_back(key);
+                continue;
+            }
+            if let Some(id) = image.id {
+                deletions.push(ImageUpdate::DeleteImage(id));
+            }
+            load.image_response = ImageResponse::MetadataLoaded(image.metadata);
+        }
+        if !deletions.is_empty() {
+            self.paint_api
+                .update_images(self.webview_id.into(), deletions);
         }
     }
 
@@ -729,10 +869,16 @@ impl ImageCacheStore {
         origin: &ImmutableOrigin,
         cors_setting: &Option<CorsSettings>,
     ) {
-        if let Some(loaded_image) =
-            self.completed_loads
-                .remove(&(url.clone(), origin.clone(), *cors_setting)) &&
-            let ImageResponse::Loaded(Image::Raster(image), _) = loaded_image.image_response &&
+        let key = (url.clone(), origin.clone(), *cors_setting);
+        let Some(loaded_image) = self.completed_loads.remove(&key) else {
+            return;
+        };
+        if let Some(source) = loaded_image.source {
+            self.source_bytes -= source.bytes.capacity();
+            self.recent_rasters.retain(|entry| *entry != key);
+            self.older_rasters.retain(|entry| *entry != key);
+        }
+        if let ImageResponse::Loaded(Image::Raster(image), _) = loaded_image.image_response &&
             let Some(id) = image.id
         {
             self.paint_api.update_images(
@@ -774,22 +920,6 @@ impl ImageCacheStore {
         }
     }
 
-    /// Return a completed image if it exists, or None if there is no complete load
-    /// or the complete load is not fully decoded or is unavailable.
-    fn get_completed_image_if_available(
-        &self,
-        url: ServoUrl,
-        origin: ImmutableOrigin,
-        cors_setting: Option<CorsSettings>,
-    ) -> Option<Result<(Image, ServoUrl), ()>> {
-        self.completed_loads
-            .get(&(url, origin, cors_setting))
-            .map(|completed_load| match &completed_load.image_response {
-                ImageResponse::Loaded(image, url) => Ok((image.clone(), url.clone())),
-                ImageResponse::FailedToLoadOrDecode | ImageResponse::MetadataLoaded(_) => Err(()),
-            })
-    }
-
     /// Handle a message from one of the decoder worker threads or from a sync
     /// decoding operation.
     fn handle_decoder(&mut self, msg: DecoderMsg) {
@@ -808,6 +938,7 @@ impl ImageCacheStore {
 }
 
 pub struct ImageCacheFactoryImpl {
+    bitmaps: Arc<BitmapCache>,
     /// The data to use for the broken image icon used when images cannot load.
     broken_image_icon_data: Arc<ResourceBytes>,
     /// Thread pool for image decoding
@@ -819,6 +950,7 @@ impl ImageCacheFactoryImpl {
         debug!("Creating new ImageCacheFactoryImpl");
 
         Self {
+            bitmaps: Arc::new(BitmapCache::new(1024)),
             broken_image_icon_data: Arc::new(broken_image_icon_data),
             thread_pool: ThreadPool::global(),
         }
@@ -858,9 +990,13 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
         };
 
         Arc::new(ImageCacheImpl {
+            bitmaps: self.bitmaps.clone(),
             store: Arc::new(Mutex::new(ImageCacheStore {
                 pending_loads: AllPendingLoads::new(),
                 completed_loads: HashMap::new(),
+                recent_rasters: VecDeque::new(),
+                older_rasters: VecDeque::new(),
+                source_bytes: 0,
                 vector_images: FxHashMap::default(),
                 rasterized_vector_images: FxHashMap::default(),
                 broken_image_icon_image: OnceCell::new(),
@@ -880,6 +1016,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
 }
 
 pub struct ImageCacheImpl {
+    bitmaps: Arc<BitmapCache>,
     /// Per-[`ImageCache`] data.
     store: Arc<Mutex<ImageCacheStore>>,
     /// Maps an SVGElement uuid to a pending image id in the store
@@ -960,9 +1097,9 @@ impl ImageCache for ImageCacheImpl {
         cors_setting: Option<CorsSettings>,
     ) -> Option<Image> {
         let store = self.store.lock();
-        let result = store.get_completed_image_if_available(url, origin, cors_setting);
-        match result {
-            Some(Ok((img, _))) => Some(img),
+        let load = store.completed_loads.get(&(url, origin, cors_setting))?;
+        match &load.image_response {
+            ImageResponse::Loaded(image, _) => Some(image.clone()),
             _ => None,
         }
     }
@@ -974,20 +1111,24 @@ impl ImageCache for ImageCacheImpl {
         cors_setting: Option<CorsSettings>,
     ) -> ImageCacheResult {
         let mut store = self.store.lock();
-        if let Some(result) =
-            store.get_completed_image_if_available(url.clone(), origin.clone(), cors_setting)
-        {
-            match result {
-                Ok((image, image_url)) => {
+        let key = (url.clone(), origin.clone(), cors_setting);
+        if let Some(load) = store.completed_loads.get(&key) {
+            match &load.image_response {
+                ImageResponse::Loaded(image, image_url) => {
                     debug!("{} is available", url);
                     return ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
-                        image,
-                        url: image_url,
+                        image: image.clone(),
+                        url: image_url.clone(),
                     });
                 },
-                Err(()) => {
+                ImageResponse::FailedToLoadOrDecode => {
                     debug!("{} is not available", url);
                     return ImageCacheResult::FailedToLoadOrDecode;
+                },
+                ImageResponse::MetadataLoaded(_) => {
+                    if let Some(id) = self.restore_raster(&mut store, key) {
+                        return ImageCacheResult::Pending(id);
+                    }
                 },
             }
         }
@@ -1321,7 +1462,7 @@ impl ImageCache for ImageCacheImpl {
                 debug!("Received EOF for {:?}", key);
                 match result {
                     Ok(_) => {
-                        let (bytes, cors_status, content_type) = {
+                        let (bytes, cors_status, content_type, origin) = {
                             let mut store = self.store.lock();
                             if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
                                 pending_load.result = Some(Ok(()));
@@ -1333,6 +1474,7 @@ impl ImageCache for ImageCacheImpl {
                                     pending_load.bytes.mark_complete(),
                                     pending_load.cors_status,
                                     pending_load.content_type.clone(),
+                                    pending_load.load_origin.clone(),
                                 )
                             } else {
                                 debug!("Pending load for id {:?} already evicted from cache", id);
@@ -1342,6 +1484,7 @@ impl ImageCache for ImageCacheImpl {
 
                         let local_store = self.store.clone();
                         let usvg_options = self.usvg_options.clone();
+                        let bitmaps = self.bitmaps.clone();
                         self.thread_pool.spawn(move || {
                             let msg = decode_bytes_sync(
                                 key,
@@ -1349,6 +1492,8 @@ impl ImageCache for ImageCacheImpl {
                                 cors_status,
                                 content_type,
                                 usvg_options,
+                                origin,
+                                &bitmaps,
                             );
                             local_store.lock().handle_decoder(msg);
                         });
@@ -1444,6 +1589,9 @@ impl ImageCacheStore {
         // explicitly on pipeline close, and again on Drop (as a safeguard,
         // since we could forget to explicitly clear).
         self.completed_loads = Default::default();
+        self.recent_rasters.clear();
+        self.older_rasters.clear();
+        self.source_bytes = 0;
         self.vector_images = Default::default();
         self.rasterized_vector_images = Default::default();
         self.svg_rasterization_task_store = Default::default();
@@ -1461,6 +1609,43 @@ impl Drop for ImageCacheStore {
 }
 
 impl ImageCacheImpl {
+    /// Restore from the original response, without another fetch. Move it
+    /// back to pending before starting the worker so concurrent consumers
+    /// join the same decode, even if a listener arrives late.
+    fn restore_raster(&self, store: &mut ImageCacheStore, key: ImageKey) -> Option<LoadKey> {
+        let load = store.completed_loads.get_mut(&key)?;
+        let ImageResponse::MetadataLoaded(metadata) = load.image_response else {
+            return None;
+        };
+        let RasterSource {
+            bytes,
+            cors,
+            final_url,
+            response_end,
+        } = *load.source.take()?;
+        let id = load.id;
+        store.completed_loads.remove(&key);
+        store.source_bytes -= bytes.capacity();
+        let mut pending = PendingLoad::new(key.0.clone(), key.1.clone(), key.2);
+        pending.metadata = Some(metadata);
+        pending.result = Some(Ok(()));
+        pending.bytes = ImageBytes::Complete(bytes.clone());
+        pending.cors_status = cors;
+        pending.final_url = Some(final_url);
+        pending.response_end = response_end;
+        let origin = key.1.clone();
+        store.pending_loads.url_to_load_key.insert(key, id);
+        store.pending_loads.loads.insert(id, pending);
+        let local_store = self.store.clone();
+        let bitmaps = self.bitmaps.clone();
+        self.thread_pool.spawn(move || {
+            let image = decode_raster(&bytes, cors, origin, &bitmaps)
+                .map(DecodedImage::Raster);
+            local_store.lock().handle_decoder(DecoderMsg { key: id, image });
+        });
+        Some(id)
+    }
+
     /// Require self.store.lock() before calling.
     fn add_listener_with_store(&self, store: &mut ImageCacheStore, listener: ImageLoadListener) {
         let id = listener.id;
@@ -1471,8 +1656,15 @@ impl ImageCacheImpl {
             load.add_listener(listener);
             return;
         }
-        if let Some(load) = store.completed_loads.values().find(|l| l.id == id) {
-            listener.respond(load.image_response.clone());
+        if let Some((key, load)) = store.completed_loads.iter().find(|(_, l)| l.id == id) {
+            if matches!(load.image_response, ImageResponse::MetadataLoaded(_)) {
+                let key = key.clone();
+                if self.restore_raster(store, key).is_some() {
+                    self.add_listener_with_store(store, listener);
+                }
+            } else {
+                listener.respond(load.image_response.clone());
+            }
             return;
         }
         warn!("Couldn't find cached entry for listener {:?}", id);

@@ -72,6 +72,39 @@ fn retained_display_list_bytes(servo_test: &ServoTest) -> usize {
 }
 
 #[test]
+fn test_memory_report_with_observable_arrays() {
+    let servo_test = ServoTest::new_with_builder(|builder| {
+        let mut preferences = Preferences::default();
+        preferences.dom_adoptedstylesheet_enabled = true;
+        builder.preferences(preferences)
+    });
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(Url::parse("data:text/html,<!doctype html><body>styles").unwrap())
+        .build();
+    show_webview_and_wait_for_rendering_to_be_ready(&servo_test, &webview, &delegate);
+    // Keep an observable array and a regular DOM proxy live during the heap walk.
+    let setup = "window.sheets = document.adoptedStyleSheets;
+                 window.nodes = document.childNodes;
+                 sheets.push(new CSSStyleSheet());
+                 sheets.length === 1 && nodes.length > 0";
+    assert_eq!(
+        evaluate_javascript(&servo_test, webview.clone(), setup),
+        Ok(Boolean(true))
+    );
+    retained_display_list_bytes(&servo_test);
+    assert_eq!(
+        evaluate_javascript(
+            &servo_test,
+            webview,
+            "sheets.pop() instanceof CSSStyleSheet && nodes === document.childNodes"
+        ),
+        Ok(Boolean(true))
+    );
+}
+
+#[test]
 fn test_create_webview() {
     let servo_test = ServoTest::new();
     let delegate = Rc::new(WebViewDelegateImpl::default());

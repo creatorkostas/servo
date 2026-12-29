@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use app_units::Au;
 use embedder_traits::UntrustedNodeAddress;
@@ -38,7 +38,48 @@ use webrender_api::units::{DeviceIntSize, DeviceSize};
 use crate::fragment_tree::BoxFragment;
 use crate::geom::PhysicalRect;
 
-pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
+type CachedImageOrError = Result<CachedImage, ResolveImageError>;
+
+/// Keep CSS images in use by the display list alive, without pinning every
+/// background ever seen on a long-lived document. The network image cache
+/// remains authoritative for lookups after a layout cache miss.
+#[derive(Default)]
+pub(crate) struct ResolvedImageCache {
+    entries: HashMap<ServoUrl, (CachedImageOrError, AtomicBool)>,
+    new_rasters: usize,
+}
+
+impl ResolvedImageCache {
+    fn get(&self, url: &ServoUrl) -> Option<CachedImageOrError> {
+        let (image, used) = self.entries.get(url)?;
+        used.store(true, Ordering::Relaxed);
+        Some(image.clone())
+    }
+
+    fn insert(&mut self, url: ServoUrl, image: CachedImageOrError) {
+        if matches!(&image, Ok(CachedImage::Raster(_))) {
+            self.new_rasters += 1;
+        }
+        self.entries.insert(url, (image, AtomicBool::new(true)));
+    }
+
+    pub(crate) fn remove(&mut self, url: &ServoUrl) {
+        self.entries.remove(url);
+    }
+
+    pub(crate) fn finish_display_list(&mut self) {
+        // Only scan during churn. Scale the interval with the cache size
+        // so adding many distinct visible pictures stays linear overall.
+        if self.new_rasters < (self.entries.len() / 4).max(8) {
+            return;
+        }
+        self.new_rasters = 0;
+        self.entries.retain(|_, (image, used)| {
+            let recently_used = std::mem::take(used.get_mut());
+            recently_used || !matches!(image, Ok(CachedImage::Raster(raster)) if !raster.should_animate())
+        });
+    }
+}
 
 /// What restyling changed in boxes that are otherwise preserved. When that is only transforms and
 /// opacities, the current display list can be updated instead of building a new one.
@@ -163,7 +204,7 @@ pub(crate) struct ImageResolver {
 
     // A cache that maps image resources used in CSS (e.g as the `url()` value
     // for `background-image` or `content` property) to the final resolved image data.
-    pub resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
+    pub resolved_images_cache: Arc<RwLock<ResolvedImageCache>>,
 
     /// The current animation timeline value used to properly initialize animating images.
     pub animation_timeline_value: f64,
@@ -249,7 +290,7 @@ impl ImageResolver {
         is_internal_request: InternalRequest,
     ) -> Result<CachedImage, ResolveImageError> {
         if let Some(cached_image) = self.resolved_images_cache.read().get(&url) {
-            return cached_image.clone();
+            return cached_image;
         }
 
         let result =

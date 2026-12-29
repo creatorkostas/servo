@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
@@ -27,12 +28,11 @@ use servo_constellation_traits::{
 };
 use servo_geometry::{DeviceIndependentPixel, FastLayoutTransform, au_rect_to_f32_rect};
 use style_traits::CSSPixel;
-use webrender::RenderApi;
 use webrender_api::units::{
     Au, DevicePixel, DevicePoint, DeviceRect, LayoutTransform, LayoutVector2D,
     RectExt,
 };
-use webrender_api::{DocumentId, ExternalScrollId, PropertyBindingKey, ScrollLocation};
+use webrender_api::{ApiHitTester, ExternalScrollId, PropertyBindingKey, ScrollLocation};
 
 use crate::paint::RepaintReason;
 use crate::painter::Painter;
@@ -133,8 +133,8 @@ pub(crate) struct WebViewRenderer {
     embedder_to_constellation_sender: Sender<EmbedderToConstellationMessage>,
     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
     refresh_driver: Rc<BaseRefreshDriver>,
-    /// The active webrender document.
-    webrender_document: DocumentId,
+    /// The shared hit tester for the current WebRender document.
+    hit_tester: Arc<dyn ApiHitTester>,
 }
 
 impl WebViewRenderer {
@@ -143,7 +143,7 @@ impl WebViewRenderer {
         viewport_details: ViewportDetails,
         embedder_to_constellation_sender: Sender<EmbedderToConstellationMessage>,
         refresh_driver: Rc<BaseRefreshDriver>,
-        webrender_document: DocumentId,
+        hit_tester: Arc<dyn ApiHitTester>,
         pinch_zoom_property_binding_key: PropertyBindingKey<LayoutTransform>,
     ) -> Self {
         let hidpi_scale_factor = viewport_details.hidpi_scale_factor;
@@ -168,22 +168,18 @@ impl WebViewRenderer {
             screen_size: viewport_details.device_size,
             embedder_to_constellation_sender,
             refresh_driver,
-            webrender_document,
+            hit_tester,
             pinch_zoom_property_binding_key,
         }
     }
 
-    fn hit_test(&self, webrender_api: &RenderApi, point: DevicePoint) -> Vec<PaintHitTestResult> {
+    fn hit_test(&self, point: DevicePoint) -> Vec<PaintHitTestResult> {
         // The point is relative to this `WebView`, which may be one of several in the scene.
         let point = point + self.rect.min.to_vector();
         if !self.rect.contains(point) {
             return vec![];
         }
-        Painter::hit_test_at_point_with_api_and_document(
-            webrender_api,
-            self.webrender_document,
-            point,
-        )
+        Painter::hit_test_at_point(&*self.hit_tester, point)
     }
 
     pub(crate) fn animation_callbacks_running(&self) -> bool {
@@ -417,7 +413,6 @@ impl WebViewRenderer {
 
     fn dispatch_input_event_with_hit_testing(
         &mut self,
-        render_api: &RenderApi,
         event: InputEventAndId,
     ) -> bool {
         let event_point = event
@@ -437,7 +432,7 @@ impl WebViewRenderer {
                     InputEvent::Touch(_) => self.touch_handler.get_hit_test_result_cache_value(),
                     _ => None,
                 }
-                .or_else(|| self.hit_test(render_api, point).into_iter().nth(0));
+                .or_else(|| self.hit_test(point).into_iter().next());
                 if hit_test_result.is_none() {
                     warn!("Empty hit test result for input event, ignoring.");
                     return false;
@@ -483,12 +478,11 @@ impl WebViewRenderer {
 
     pub(crate) fn notify_input_event(
         &mut self,
-        render_api: &RenderApi,
         repaint_reason: &Cell<RepaintReason>,
         event_and_id: InputEventAndId,
     ) -> bool {
         if let InputEvent::Touch(touch_event) = event_and_id.event {
-            return self.on_touch_event(render_api, repaint_reason, touch_event, event_and_id.id);
+            return self.on_touch_event(repaint_reason, touch_event, event_and_id.id);
         }
 
         if let InputEvent::Wheel(wheel_event) = event_and_id.event {
@@ -504,12 +498,11 @@ impl WebViewRenderer {
             self.observe_frames_for_wheel_scroll();
         }
 
-        self.dispatch_input_event_with_hit_testing(render_api, event_and_id)
+        self.dispatch_input_event_with_hit_testing(event_and_id)
     }
 
     fn send_touch_event(
         &mut self,
-        render_api: &RenderApi,
         event: TouchEvent,
         id: InputEventId,
     ) -> bool {
@@ -521,7 +514,7 @@ impl WebViewRenderer {
             id,
         };
 
-        let result = self.dispatch_input_event_with_hit_testing(render_api, input_event_and_id);
+        let result = self.dispatch_input_event_with_hit_testing(input_event_and_id);
 
         // We only post-process events that are actually cancelable. Uncancelable ones
         // are processed immediately and can be ignored once they have been sent to the
@@ -536,16 +529,15 @@ impl WebViewRenderer {
 
     pub(crate) fn on_touch_event(
         &mut self,
-        render_api: &RenderApi,
         repaint_reason: &Cell<RepaintReason>,
         event: TouchEvent,
         id: InputEventId,
     ) -> bool {
         let result = match event.event_type {
-            TouchEventType::Down => self.on_touch_down(render_api, event, id),
-            TouchEventType::Move => self.on_touch_move(render_api, event, id),
-            TouchEventType::Up => self.on_touch_up(render_api, event, id),
-            TouchEventType::Cancel => self.on_touch_cancel(render_api, event, id),
+            TouchEventType::Down => self.on_touch_down(event, id),
+            TouchEventType::Move => self.on_touch_move(event, id),
+            TouchEventType::Up => self.on_touch_up(event, id),
+            TouchEventType::Cancel => self.on_touch_cancel(event, id),
         };
 
         self.touch_handler
@@ -558,7 +550,6 @@ impl WebViewRenderer {
 
     fn on_touch_down(
         &mut self,
-        render_api: &RenderApi,
         event: TouchEvent,
         id: InputEventId,
     ) -> bool {
@@ -566,12 +557,11 @@ impl WebViewRenderer {
             .point
             .as_device_point(self.device_pixels_per_page_pixel());
         self.touch_handler.on_touch_down(event.touch_id, point);
-        self.send_touch_event(render_api, event, id)
+        self.send_touch_event(event, id)
     }
 
     fn on_touch_move(
         &mut self,
-        render_api: &RenderApi,
         mut event: TouchEvent,
         id: InputEventId,
     ) -> bool {
@@ -604,7 +594,7 @@ impl WebViewRenderer {
             self.touch_handler.current_sequence_id,
             event.touch_id,
         ) {
-            reached_constellation = self.send_touch_event(render_api, event, id);
+            reached_constellation = self.send_touch_event(event, id);
             if reached_constellation && event.is_cancelable() {
                 self.touch_handler.set_handling_touch_move_for_touch_id(
                     self.touch_handler.current_sequence_id,
@@ -618,7 +608,6 @@ impl WebViewRenderer {
 
     fn on_touch_up(
         &mut self,
-        render_api: &RenderApi,
         mut event: TouchEvent,
         id: InputEventId,
     ) -> bool {
@@ -629,12 +618,11 @@ impl WebViewRenderer {
         if self.touch_handler.on_touch_up(event.touch_id, point) {
             event.can_synthesize_mouse_events = true;
         }
-        self.send_touch_event(render_api, event, id)
+        self.send_touch_event(event, id)
     }
 
     fn on_touch_cancel(
         &mut self,
-        render_api: &RenderApi,
         event: TouchEvent,
         id: InputEventId,
     ) -> bool {
@@ -642,7 +630,7 @@ impl WebViewRenderer {
             .point
             .as_device_point(self.device_pixels_per_page_pixel());
         self.touch_handler.on_touch_cancel(event.touch_id, point);
-        self.send_touch_event(render_api, event, id)
+        self.send_touch_event(event, id)
     }
 
     fn on_touch_event_processed(
@@ -821,7 +809,6 @@ impl WebViewRenderer {
     /// It is up to the caller to ensure that these events update the rendering appropriately.
     pub(crate) fn process_pending_scroll_and_pinch_zoom_events(
         &mut self,
-        render_api: &RenderApi,
     ) -> (PinchZoomResult, Option<ScrollResult>) {
         if self.pending_scroll_zoom_events.is_empty() {
             return (PinchZoomResult::DidNotPinchZoom, None);
@@ -885,7 +872,6 @@ impl WebViewRenderer {
 
         let scroll_result = combined_scroll_event.and_then(|combined_event| {
             self.scroll_node_at_device_point(
-                render_api,
                 combined_event.point.to_f32(),
                 combined_event.scroll,
                 combined_event.scroll_type,
@@ -919,7 +905,6 @@ impl WebViewRenderer {
     /// scrolled, the id, and the final scroll delta.
     fn scroll_node_at_device_point(
         &mut self,
-        render_api: &RenderApi,
         cursor: DevicePoint,
         scroll: Scroll,
         scroll_type: ScrollType,
@@ -939,7 +924,7 @@ impl WebViewRenderer {
             .touch_handler
             .get_hit_test_result_cache_value()
             .map(|result| vec![result])
-            .unwrap_or_else(|| self.hit_test(render_api, cursor));
+            .unwrap_or_else(|| self.hit_test(cursor));
 
         // Iterate through all hit test results, processing only the first node of each pipeline.
         // This is needed to propagate the scroll events from a pipeline representing an iframe to

@@ -360,7 +360,7 @@ impl FetchResponseListener for ClassicContext {
         chunk: Bytes,
     ) {
         if self.status.is_ok() {
-            self.data.extend_from_slice(&chunk);
+            network_listener::append_source(&mut self.data, chunk);
         }
     }
 
@@ -432,7 +432,16 @@ impl FetchResponseListener for ClassicContext {
                 1,
             );
 
-            let src = Arc::new(source_text.to_string());
+            // For an unchanged UTF-8 response transfer the network buffer to
+            // the compiler. BOM stripping and source substitutions may point
+            // at a different slice, in which case keep the decoded text.
+            let src = match source_text {
+                Cow::Borrowed(text) if std::ptr::eq(text.as_bytes(), self.data.as_ref()) => {
+                    String::from_utf8(Vec::from(self.data)).expect("already decoded as UTF-8")
+                },
+                text => text.into_owned(),
+            };
+            let src = Arc::new(src);
 
             let task_source = global
                 .task_manager()
@@ -476,6 +485,9 @@ impl FetchResponseListener for ClassicContext {
             1,
         );
 
+        // Execution can synchronously parse and run more scripts. The compiler
+        // no longer borrows the response, so don't retain it across that work.
+        drop(self.data);
         let load = Script::Classic(script);
         *elem.result.borrow_mut() = Some(Ok(load.into()));
         elem.finish_fetching_a_script(cx, self.kind);
@@ -493,7 +505,7 @@ impl FetchResponseListener for ClassicContext {
     }
 
     fn process_content_length(&mut self, _request_id: RequestId, size: usize) {
-        self.data.reserve(size.saturating_sub(self.data.len()));
+        network_listener::reserve_source(&mut self.data, size);
     }
 }
 

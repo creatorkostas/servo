@@ -794,6 +794,14 @@ impl Runtime {
                     .unwrap_or(u32::MAX),
             );
 
+            // On Windows, bound the young generation per runtime. A smaller
+            // pause target lets SpiderMonkey adapt to interactive workloads.
+            #[cfg(windows)]
+            {
+                JS_SetGCParameter(cx, JSGCParamKey::JSGC_MAX_NURSERY_BYTES, 8 << 20);
+                JS_SetGCParameter(cx, JSGCParamKey::JSGC_NURSERY_MAX_TIME_GOAL_MS, 2);
+            }
+
             // Pre-barriers aren't implemented correctly at the moment, so this preference
             // defaults to false.
             JS_SetGCParameter(

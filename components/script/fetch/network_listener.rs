@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use content_security_policy::Violation;
 use js::context::JSContext;
 use net_traits::request::RequestId;
@@ -21,6 +21,24 @@ use crate::dom::performance::performanceresourcetiming::{
     InitiatorType, PerformanceResourceTiming,
 };
 use crate::tasks::task_source::SendableTaskSource;
+
+/// Reuse an owned network chunk when the response had no length hint. Keep
+/// an existing allocation when the loader has already reserved the full body.
+pub(crate) fn append_source(data: &mut BytesMut, chunk: Bytes) {
+    if data.capacity() == 0 {
+        *data = match chunk.try_into_mut() {
+            Ok(bytes) => bytes,
+            Err(shared) => BytesMut::from(shared.as_ref()),
+        };
+    } else {
+        data.extend_from_slice(&chunk);
+    }
+}
+
+/// Content-Length is only a hint. Grow beyond this when the data arrives.
+pub(crate) fn reserve_source(data: &mut BytesMut, size: usize) {
+    data.reserve(size.min(4 * 1024 * 1024).saturating_sub(data.len()));
+}
 
 pub(crate) trait ResourceTimingListener {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl);

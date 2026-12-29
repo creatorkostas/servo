@@ -1156,18 +1156,26 @@ impl ReadableStream {
     }
 
     /// <https://streams.spec.whatwg.org/#readablestream-enqueue>
-    pub(crate) fn enqueue_native(&self, cx: &mut JSContext, bytes: Vec<u8>) {
+    pub(crate) fn enqueue_native<'a>(
+        &self,
+        cx: &mut JSContext,
+        bytes: impl Into<std::borrow::Cow<'a, [u8]>>,
+    ) {
+        let bytes = bytes.into();
         match self.controller.borrow().as_ref() {
             Some(ControllerType::Default(controller)) => controller
                 .get()
                 .expect("Stream should have controller.")
-                .enqueue_native(cx, bytes),
+                .enqueue_native(cx, bytes.into_owned()),
             Some(ControllerType::Byte(controller)) => {
                 if bytes.is_empty() {
                     return;
                 }
 
                 let controller = controller.get().expect("Stream should have controller.");
+                if controller.consume_native_chunk(cx, &bytes) {
+                    return;
+                }
                 rooted!(&in(cx) let mut chunk_object = ptr::null_mut::<JSObject>());
                 create_buffer_source::<Uint8>(cx, &bytes, chunk_object.handle_mut())
                     .expect("failed to create buffer source for native byte chunk.");

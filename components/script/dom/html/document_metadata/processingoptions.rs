@@ -5,7 +5,7 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use cssparser::match_ignore_ascii_case;
 use http::header::HeaderMap;
 use hyper_serde::Serde;
@@ -325,7 +325,6 @@ impl LinkProcessingOptions {
             url,
             link,
             type_: LinkFetchContextType::Preload,
-            response_body: BytesMut::new(),
         };
         document.insert_preloaded_resource(key, preload_id);
         // Step 11. Set controller to the result of fetching request, with processResponseConsumeBody
@@ -473,8 +472,6 @@ pub(crate) struct LinkFetchContext {
 
     /// The type of fetching we perform, used when report timings.
     pub(crate) type_: LinkFetchContextType,
-
-    pub(crate) response_body: BytesMut,
 }
 
 impl FetchResponseListener for LinkFetchContext {
@@ -495,11 +492,9 @@ impl FetchResponseListener for LinkFetchContext {
         _: &mut js::context::JSContext,
         _: &GlobalScope,
         _: RequestId,
-        chunk: Bytes,
+        _: Bytes,
     ) {
-        if matches!(self.type_, LinkFetchContextType::Preload) {
-            self.response_body.extend_from_slice(&chunk);
-        }
+        // The network thread retains the preload body for its consumer.
     }
 
     /// Step 7 of <https://html.spec.whatwg.org/multipage/#link-type-prefetch:fetch-and-process-the-linked-resource-2>
@@ -534,11 +529,6 @@ impl FetchResponseListener for LinkFetchContext {
         violations: Vec<Violation>,
     ) {
         global.report_csp_violations(cx, violations, None, None);
-    }
-
-    fn process_content_length(&mut self, _request_id: RequestId, size: usize) {
-        self.response_body
-            .reserve(size.saturating_sub(self.response_body.len()));
     }
 }
 

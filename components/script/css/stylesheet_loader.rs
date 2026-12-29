@@ -26,7 +26,7 @@ use style::media_queries::MediaList;
 use style::shared_lock::{Locked, SharedRwLock};
 use style::stylesheets::import_rule::{ImportLayer, ImportSheet, ImportSupportsCondition};
 use style::stylesheets::{
-    ImportRule, Origin, Stylesheet, StylesheetLoader as StyleStylesheetLoader, UrlExtraData,
+    CssRule, ImportRule, Origin, Stylesheet, StylesheetLoader as StyleStylesheetLoader, UrlExtraData,
 };
 use style::values::CssUrl;
 
@@ -52,7 +52,47 @@ use crate::unminify::{
     BeautifyFileType, create_output_file, create_temp_files, execute_js_beautify,
 };
 
-/// An struct which is used to uniquely identify a [`StylesheetContext`] for
+/// Stylo grows a declaration list to at least four entries on first push.
+/// Many generated stylesheets contain thousands of one-property rules.
+/// A clone of the finished block has exactly the required capacity. Keep
+/// each rule's identity and its independent CSSOM mutation semantics.
+fn compact_stylesheet(sheet: &Stylesheet) {
+    let mut blocks = Vec::new();
+    {
+        let guard = sheet.shared_lock.read();
+        let contents = sheet.contents.read_with(&guard);
+        let mut stack = vec![contents.rules(&guard).iter()];
+        while let Some(rules) = stack.last_mut() {
+            let Some(rule) = rules.next() else {
+                stack.pop();
+                continue;
+            };
+            // Imported sheets finish independently and may still be loading.
+            if matches!(rule, CssRule::Import(_)) {
+                continue;
+            }
+            if let CssRule::Style(style) = rule {
+                let block = &style.read_with(&guard).block;
+                let data = block.read_with(&guard);
+                if matches!(data.len(), 1 | 2) && !data.immutable.load(Ordering::Relaxed) {
+                    blocks.push(block.clone());
+                }
+            }
+            let children = rule.children(&guard);
+            if !children.is_empty() {
+                stack.push(children.iter());
+            }
+        }
+    }
+
+    let mut guard = sheet.shared_lock.write();
+    for block in blocks {
+        let data = block.write_with(&mut guard);
+        *data = data.clone();
+    }
+}
+
+/// A struct which is used to uniquely identify a [`StylesheetContext`] for
 /// tracking the set of script-blocking stylesheets.
 #[derive(Clone, Copy, Eq, Hash, JSTraceable, MallocSizeOf, PartialEq)]
 pub(crate) struct StylesheetContextId(usize);
@@ -260,11 +300,18 @@ impl StylesheetContext {
     }
 
     fn do_post_parse_tasks(
-        self,
+        mut self,
         success: bool,
         stylesheet: Arc<Stylesheet>,
         cx: &mut js::context::JSContext,
     ) {
+        // Only compact large external sheets, on the script thread before
+        // publishing the sheet to layout or script.
+        let source_size = self.data.len();
+        self.data = BytesMut::new();
+        if success && source_size >= 128 * 1024 {
+            compact_stylesheet(&stylesheet);
+        }
         let element = self.element.root();
         let document = self.document.root();
         let owner = element
@@ -365,7 +412,7 @@ impl FetchResponseListener for StylesheetContext {
         _: RequestId,
         payload: Bytes,
     ) {
-        self.data.extend_from_slice(&payload);
+        network_listener::append_source(&mut self.data, payload);
     }
 
     fn process_response_eof(
@@ -445,7 +492,7 @@ impl FetchResponseListener for StylesheetContext {
     }
 
     fn process_content_length(&mut self, _request_id: RequestId, size: usize) {
-        self.data.reserve(size.saturating_sub(self.data.len()));
+        network_listener::reserve_source(&mut self.data, size);
     }
 }
 

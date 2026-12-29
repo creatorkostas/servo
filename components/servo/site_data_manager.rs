@@ -10,6 +10,7 @@ use log::warn;
 use net_traits::pub_domains::registered_domain_name;
 use net_traits::{CookieOperationId, ResourceThreads, SiteDescriptor};
 use rustc_hash::FxHashMap;
+use servo_constellation::PrivateStorage;
 use servo_url::ServoUrl;
 use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageType};
@@ -99,7 +100,7 @@ pub struct SiteDataManager {
     public_resource_threads: ResourceThreads,
     private_resource_threads: ResourceThreads,
     public_storage_threads: StorageThreads,
-    private_storage_threads: StorageThreads,
+    private_storage_threads: PrivateStorage,
     next_cookie_op_id: Cell<u64>,
     pending_cookie_callbacks: RefCell<FxHashMap<CookieOperationId, CookieOperationCallback>>,
 }
@@ -109,7 +110,7 @@ impl SiteDataManager {
         public_resource_threads: ResourceThreads,
         private_resource_threads: ResourceThreads,
         public_storage_threads: StorageThreads,
-        private_storage_threads: StorageThreads,
+        private_storage_threads: PrivateStorage,
     ) -> Self {
         Self {
             public_resource_threads,
@@ -175,10 +176,9 @@ impl SiteDataManager {
                 .webstorage_origins(WebStorageType::Local);
             add_origins(public_origins, StorageType::Local);
 
-            let private_origins = self
-                .private_storage_threads
-                .webstorage_origins(WebStorageType::Local);
-            add_origins(private_origins, StorageType::Local);
+            if let Some(private) = self.private_storage_threads.get() {
+                add_origins(private.webstorage_origins(WebStorageType::Local), StorageType::Local);
+            }
         }
 
         if storage_types.contains(StorageType::Session) {
@@ -187,10 +187,9 @@ impl SiteDataManager {
                 .webstorage_origins(WebStorageType::Session);
             add_origins(public_origins, StorageType::Session);
 
-            let private_origins = self
-                .private_storage_threads
-                .webstorage_origins(WebStorageType::Session);
-            add_origins(private_origins, StorageType::Session);
+            if let Some(private) = self.private_storage_threads.get() {
+                add_origins(private.webstorage_origins(WebStorageType::Session), StorageType::Session);
+            }
         }
 
         let mut result: Vec<SiteData> = all_sites
@@ -216,15 +215,17 @@ impl SiteDataManager {
         if storage_types.contains(StorageType::Local) {
             self.public_storage_threads
                 .clear_webstorage_for_sites(WebStorageType::Local, sites);
-            self.private_storage_threads
-                .clear_webstorage_for_sites(WebStorageType::Local, sites);
+            if let Some(private) = self.private_storage_threads.get() {
+                private.clear_webstorage_for_sites(WebStorageType::Local, sites);
+            }
         }
 
         if storage_types.contains(StorageType::Session) {
             self.public_storage_threads
                 .clear_webstorage_for_sites(WebStorageType::Session, sites);
-            self.private_storage_threads
-                .clear_webstorage_for_sites(WebStorageType::Session, sites);
+            if let Some(private) = self.private_storage_threads.get() {
+                private.clear_webstorage_for_sites(WebStorageType::Session, sites);
+            }
         }
     }
 

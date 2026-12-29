@@ -796,6 +796,8 @@ pub enum FetchChannels {
 pub enum CoreResourceMsg {
     Fetch(RequestBuilder, FetchChannels),
     Cancel(Vec<RequestId>),
+    /// Discard preloads that a document can no longer consume.
+    ReleasePreloads(Vec<request::PreloadId>),
     /// Initiate a fetch in response to processing a redirection
     FetchRedirect(
         RequestBuilder,

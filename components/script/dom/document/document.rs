@@ -1598,6 +1598,8 @@ impl Document {
                 LoadStatus::Complete,
             ));
             self.maybe_fetch_fallback_favicon();
+            #[cfg(windows)]
+            ScriptThread::schedule_post_load_trim();
         }
     }
 
@@ -2197,9 +2199,25 @@ impl Document {
     }
 
     pub(crate) fn insert_preloaded_resource(&self, key: PreloadKey, preload_id: PreloadId) {
-        self.preloaded_resources
-            .borrow_mut()
-            .insert(key, preload_id);
+        let replaced = self.preloaded_resources.borrow_mut().insert(key, preload_id);
+        if let Some(id) = replaced {
+            self.release_preloads(vec![id]);
+        }
+    }
+
+    pub(crate) fn clear_preloads(&self) {
+        let mut resources = self.preloaded_resources.borrow_mut();
+        if !resources.is_empty() {
+            self.release_preloads(resources.drain().map(|(_, id)| id).collect());
+        }
+    }
+
+    fn release_preloads(&self, ids: Vec<PreloadId>) {
+        let _ = self
+            .window
+            .as_global_scope()
+            .resource_threads()
+            .send(net_traits::CoreResourceMsg::ReleasePreloads(ids));
     }
 
     pub(crate) fn fetch_blocking<Listener: FetchResponseListener>(
@@ -2787,8 +2805,10 @@ impl Document {
     ) {
         {
             let mut blocking_script = self.pending_parsing_blocking_script.borrow_mut();
-            let entry = blocking_script.as_mut().unwrap();
-            assert!(&*entry.element == element);
+            // A fetch can finish after abort() has cleared or replaced the queue.
+            let Some(entry) = blocking_script.as_mut().filter(|e| &*e.element == element) else {
+                return;
+            };
             entry.loaded(result);
         }
         self.process_pending_parsing_blocking_script(cx);
@@ -2828,10 +2848,10 @@ impl Document {
     ) {
         {
             let mut scripts = self.asap_scripts_set.borrow_mut();
-            let idx = scripts
-                .iter()
-                .position(|entry| &**entry == element)
-                .unwrap();
+            // abort() discards pending scripts, including already queued completions.
+            let Some(idx) = scripts.iter().position(|entry| &**entry == element) else {
+                return;
+            };
             scripts.swap_remove(idx);
         }
         element.execute(cx, result);
@@ -2851,7 +2871,9 @@ impl Document {
         element: &HTMLScriptElement,
         result: ScriptResult,
     ) {
-        self.asap_in_order_scripts_list.loaded(element, result);
+        if !self.asap_in_order_scripts_list.loaded(element, result) {
+            return;
+        }
         while let Some((element, result)) = self
             .asap_in_order_scripts_list
             .take_next_ready_to_be_executed()
@@ -2875,8 +2897,9 @@ impl Document {
         element: &HTMLScriptElement,
         result: ScriptResult,
     ) {
-        self.deferred_scripts.loaded(element, result);
-        self.process_deferred_scripts(cx);
+        if self.deferred_scripts.loaded(element, result) {
+            self.process_deferred_scripts(cx);
+        }
     }
 
     /// Step 5 of <https://html.spec.whatwg.org/multipage/#the-end>
@@ -7806,13 +7829,14 @@ impl PendingInOrderScriptVec {
             .push_back(PendingScript::new(element));
     }
 
-    fn loaded(&self, element: &HTMLScriptElement, result: ScriptResult) {
+    /// False if the document discarded this script while its fetch was in flight.
+    fn loaded(&self, element: &HTMLScriptElement, result: ScriptResult) -> bool {
         let mut scripts = self.scripts.borrow_mut();
-        let entry = scripts
-            .iter_mut()
-            .find(|entry| &*entry.element == element)
-            .unwrap();
+        let Some(entry) = scripts.iter_mut().find(|entry| &*entry.element == element) else {
+            return false;
+        };
         entry.loaded(result);
+        true
     }
 
     fn take_next_ready_to_be_executed(&self) -> Option<(DomRoot<HTMLScriptElement>, ScriptResult)> {

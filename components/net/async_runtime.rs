@@ -38,19 +38,22 @@ impl AsyncRuntime for AsyncRuntimeHolder {
 static ASYNC_RUNTIME_HANDLE: OnceLock<Handle> = OnceLock::new();
 
 pub fn init_async_runtime() -> Box<dyn AsyncRuntime> {
-    // Initialize a tokio runtime.
+    let workers = thread::available_parallelism()
+        .map(|i| i.get())
+        .unwrap_or(servo_config::pref!(thread_pool_fallback_workers) as usize)
+        .min(servo_config::pref!(thread_pool_async_runtime_workers_max).max(1) as usize);
     let runtime = Builder::new_multi_thread()
         .thread_name_fn(|| {
             static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
             let id = ATOMIC_ID.fetch_add(1, Ordering::Relaxed);
             format!("tokio-runtime-{}", id)
         })
-        .worker_threads(
-            thread::available_parallelism()
-                .map(|i| i.get())
-                .unwrap_or(servo_config::pref!(thread_pool_fallback_workers) as usize)
-                .min(servo_config::pref!(thread_pool_async_runtime_workers_max).max(1) as usize),
-        )
+        .worker_threads(workers)
+        // Bursts of lookups and file I/O can otherwise leave dozens of OS
+        // threads idle after navigation. Socket I/O uses the async workers
+        // above and doesn't consume a slot in this blocking pool.
+        .max_blocking_threads((workers * 3).clamp(12, 32))
+        .thread_keep_alive(Duration::from_secs(3))
         .enable_io()
         .enable_time()
         .build()

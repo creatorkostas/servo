@@ -592,7 +592,7 @@ impl FetchResponseListener for ModuleContext {
         chunk: Bytes,
     ) {
         if self.status.is_ok() {
-            self.data.extend_from_slice(&chunk);
+            network_listener::append_source(&mut self.data, chunk);
         }
     }
 
@@ -788,7 +788,7 @@ impl FetchResponseListener for ModuleContext {
     }
 
     fn process_content_length(&mut self, _request_id: RequestId, size: usize) {
-        self.data.reserve(size.saturating_sub(self.data.len()));
+        network_listener::reserve_source(&mut self.data, size);
     }
 }
 

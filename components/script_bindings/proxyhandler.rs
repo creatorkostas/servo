@@ -53,6 +53,14 @@ use crate::principals::ServoJSPrincipalsRef;
 use crate::reflector::DomObject;
 use crate::str::DOMString;
 
+/// SpiderMonkey's IsProxyHandlerFamily accepts both ordinary DOM proxies and
+/// forwarding proxies. Their reserved owner slots and callbacks are unrelated.
+/// Every non-null handler extra supplied by these bindings has this type.
+pub(crate) enum ProxyHandlerExtra {
+    Dom(&'static crate::utils::DOMClass),
+    ObservableArray(crate::observablearray::ObservableArrayProxyHandlerConfig),
+}
+
 /// In WindowProxy and ProxyObject, the second slot is reserved for the
 /// cross-origin property holder weak map. This is a weak map between the realm
 /// and a property holder which stores objects that are used in cross origin

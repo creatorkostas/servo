@@ -577,6 +577,9 @@ impl Window {
     }
 
     fn clear_js_runtime_common(&self) {
+        if let Some(document) = self.document.get() {
+            document.clear_preloads();
+        }
         self.stop_geolocation_watches();
         self.as_global_scope()
             .remove_web_messaging_and_dedicated_workers_infra();

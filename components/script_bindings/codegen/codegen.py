@@ -4341,7 +4341,9 @@ let traps = ProxyTraps {{
     isConstructor: None,
 }};
 
-CreateProxyHandler(&traps, unsafe {{ Class.get() }} as *const _ as *const libc::c_void)\
+static EXTRA: ThreadUnsafeOnceLock<crate::proxyhandler::ProxyHandlerExtra> = ThreadUnsafeOnceLock::new();
+EXTRA.set(crate::proxyhandler::ProxyHandlerExtra::Dom(unsafe {{ Class.get() }}));
+CreateProxyHandler(&traps, unsafe {{ EXTRA.get() }} as *const _ as *const libc::c_void)\
 """)
 
 
@@ -5163,10 +5165,10 @@ mod {namespace} {{
     pub(crate) static HANDLER: ThreadUnsafeOnceLock<*const libc::c_void> = ThreadUnsafeOnceLock::new();
 
     pub(crate) fn init_proxy_handler<D: DomTypes>() {{
-        let config = const {{ &crate::observablearray::ObservableArrayProxyHandlerConfig {{
+        let config = const {{ &crate::proxyhandler::ProxyHandlerExtra::ObservableArray(crate::observablearray::ObservableArrayProxyHandlerConfig {{
             on_delete_item: on_delete_item::<D>,
             set_indexed_value: set_indexed_value::<D>,
-        }} }};
+        }}) }};
         HANDLER.set( unsafe {{ crate::observablearray::create_proxy_handler(config) }} );
     }}
 

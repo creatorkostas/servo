@@ -968,6 +968,25 @@ impl ReadableByteStreamController {
         // If controller.[[byobRequest]] is null, return.
     }
 
+    /// A native read-all request copies straight into its accumulator. If an
+    /// earlier chunk, a BYOB descriptor or a JS reader needs a view, use the
+    /// ordinary enqueue algorithm instead.
+    pub(crate) fn consume_native_chunk(&self, cx: &mut JSContext, chunk: &[u8]) -> bool {
+        let stream = self.stream.get().unwrap();
+        if self.close_requested.get() || !stream.is_readable() {
+            return true;
+        }
+        if !self.queue.borrow().is_empty() ||
+            !self.pending_pull_intos.borrow().is_empty() ||
+            !stream.has_default_reader() ||
+            !stream.get_default_reader().consume_native_chunk(cx, chunk)
+        {
+            return false;
+        }
+        self.call_pull_if_needed(cx);
+        true
+    }
+
     /// <https://streams.spec.whatwg.org/#readable-byte-stream-controller-enqueue>
     pub(crate) fn enqueue(
         &self,

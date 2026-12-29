@@ -10,13 +10,25 @@ use malloc_size_of_derive::MallocSizeOf;
 #[derive(Clone, MallocSizeOf)]
 pub enum VideoFrameData {
     Raw(#[conditional_malloc_size_of] Arc<Vec<u8>>),
+    /// A legacy DXGI shared handle. The buffer keeps the texture alive.
+    #[cfg(windows)]
+    Direct3D(usize),
     Texture(u32),
     OESTexture(u32),
 }
 
 pub trait Buffer: Send + Sync + MallocSizeOf {
     fn to_vec(&self) -> Option<VideoFrameData>;
+    #[cfg(windows)]
+    fn readback(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
+
+/// Shared handles only work in the process that installed the ANGLE importer.
+#[cfg(windows)]
+pub static DIRECT3D_VIDEO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Clone, MallocSizeOf)]
 pub struct VideoFrame {
@@ -49,7 +61,19 @@ impl VideoFrame {
     pub fn get_data(&self) -> Arc<Vec<u8>> {
         match self.data {
             VideoFrameData::Raw(ref data) => data.clone(),
+            #[cfg(windows)]
+            VideoFrameData::Direct3D(_) => Arc::new(self._buffer.readback().unwrap_or_else(|| {
+                vec![0; self.width as usize * self.height as usize * 4]
+            })),
             _ => unreachable!("invalid raw data request for texture frame"),
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn shared_texture(&self) -> Option<usize> {
+        match self.data {
+            VideoFrameData::Direct3D(handle) => Some(handle),
+            _ => None,
         }
     }
 
