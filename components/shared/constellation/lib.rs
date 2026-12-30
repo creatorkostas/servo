@@ -26,7 +26,7 @@ use embedder_traits::{
 pub use from_script_message::*;
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::PinchZoomInfos;
-use paint_api::display_list::PaintTimingInfo;
+use paint_api::display_list::{PaintTimingInfo, ScrollOffsets};
 use profile_traits::mem::MemoryReportResult;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,6 @@ use servo_config::prefs::PrefValue;
 use servo_url::{ImmutableOrigin, ServoUrl};
 pub use structured_data::*;
 use strum::IntoStaticStr;
-use webrender_api::units::LayoutVector2D;
 use webrender_api::{ExternalScrollId, ImageKey};
 
 /// Messages to the Constellation from the embedding layer, whether from `ServoRenderer` or
@@ -274,5 +273,5 @@ pub struct ScrollStateUpdate {
     pub scrolled_node: ExternalScrollId,
     /// A map containing the scroll offsets of the entire scroll tree. This is necessary,
     /// because scroll events can cause other nodes to scroll due to sticky positioning.
-    pub offsets: FxHashMap<ExternalScrollId, LayoutVector2D>,
+    pub offsets: ScrollOffsets,
 }

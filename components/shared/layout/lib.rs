@@ -51,7 +51,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use net_traits::image_cache::{ImageCache, ImageCacheFactory, PendingImageId};
 use net_traits::request::InternalRequest;
 use paint_api::CrossProcessPaintApi;
-use paint_api::display_list::PaintTimingInfo;
+use paint_api::display_list::{PaintTimingInfo, ScrollOffsets};
 use parking_lot::RwLock;
 use pixels::{RasterImage, Repeat};
 use profile_traits::mem::Report;
@@ -341,10 +341,7 @@ pub trait Layout {
     );
 
     /// Set the scroll states of this layout after a `Paint` scroll.
-    fn set_scroll_offsets_from_renderer(
-        &mut self,
-        scroll_states: &FxHashMap<ExternalScrollId, LayoutVector2D>,
-    );
+    fn set_scroll_offsets_from_renderer(&mut self, scroll_states: &ScrollOffsets);
 
     /// Get the scroll offset of the given scroll node with id of [`ExternalScrollId`] or `None` if it does
     /// not exist in the tree.

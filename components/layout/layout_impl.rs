@@ -35,7 +35,7 @@ use log::{debug, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
 use net_traits::image_cache::ImageCache;
 use paint_api::CrossProcessPaintApi;
-use paint_api::display_list::{AxesScrollSensitivity, PaintDisplayListInfo, ScrollType};
+use paint_api::display_list::{AxesScrollSensitivity, PaintDisplayListInfo, ScrollOffsets, ScrollType};
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::time::{
@@ -781,10 +781,7 @@ impl Layout for LayoutThread {
     ) {
     }
 
-    fn set_scroll_offsets_from_renderer(
-        &mut self,
-        scroll_states: &FxHashMap<ExternalScrollId, LayoutVector2D>,
-    ) {
+    fn set_scroll_offsets_from_renderer(&mut self, scroll_states: &ScrollOffsets) {
         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
         let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
             warn!("Received scroll offsets before finishing layout.");

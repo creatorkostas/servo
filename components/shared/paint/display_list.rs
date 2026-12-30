@@ -5,13 +5,12 @@
 //! Defines data structures which are consumed by `Paint`.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 
 use bitflags::bitflags;
 use embedder_traits::ViewportDetails;
 use euclid::SideOffsets2D;
 use malloc_size_of_derive::MallocSizeOf;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use servo_base::Epoch;
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -489,6 +488,29 @@ pub struct ScrollTree {
     pub nodes: Vec<ScrollTreeNode>,
 }
 
+/// A complete scroll snapshot, including explicit resets to the origin. Most
+/// nodes have never moved and share a pipeline, so only retain their local IDs.
+/// A missing node must not reset a newly created node in the receiving tree.
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct ScrollOffsets {
+    pipeline: Option<PipelineId>,
+    at_origin: FxHashSet<u64>,
+    other: FxHashMap<ExternalScrollId, LayoutVector2D>,
+}
+
+impl ScrollOffsets {
+    pub fn is_empty(&self) -> bool {
+        self.at_origin.is_empty() && self.other.is_empty()
+    }
+
+    fn get(&self, id: ExternalScrollId) -> Option<LayoutVector2D> {
+        if self.pipeline == Some(id.1) && self.at_origin.contains(&id.0) {
+            return Some(LayoutVector2D::zero());
+        }
+        self.other.get(&id).copied()
+    }
+}
+
 impl ScrollTree {
     /// Add a scroll node to this ScrollTree returning the id of the new node.
     pub fn add_scroll_tree_node(
@@ -640,14 +662,14 @@ impl ScrollTree {
     /// Returns a map of all scroll offsets which were actually set.
     pub fn set_all_scroll_offsets(
         &mut self,
-        offsets: &FxHashMap<ExternalScrollId, LayoutVector2D>,
+        offsets: &ScrollOffsets,
     ) -> FxHashMap<ExternalScrollId, LayoutVector2D> {
         let mut result = FxHashMap::default();
         for node in self.nodes.iter_mut() {
             if let SpatialTreeNodeInfo::Scroll(ref mut scroll_info) = node.info &&
-                let Some(offset) = offsets.get(&scroll_info.external_id) &&
+                let Some(offset) = offsets.get(scroll_info.external_id) &&
                 let Some(result_offset) =
-                    scroll_info.scroll_to_offset(*offset, ScrollType::Script)
+                    scroll_info.scroll_to_offset(offset, ScrollType::Script)
             {
                 result.insert(scroll_info.external_id, result_offset);
             }
@@ -671,15 +693,23 @@ impl ScrollTree {
         self.invalidate_cached_transforms();
     }
 
-    /// Collect all of the scroll offsets of the scrolling nodes of this tree into a
-    /// [`HashMap`] which can be applied to another tree.
-    pub fn scroll_offsets(&self) -> FxHashMap<ExternalScrollId, LayoutVector2D> {
-        HashMap::from_iter(self.nodes.iter().filter_map(|node| match node.info {
-            SpatialTreeNodeInfo::Scroll(ref scroll_info) => {
-                Some((scroll_info.external_id, scroll_info.offset))
-            },
-            _ => None,
-        }))
+    /// Collect offsets for another tree, including sticky and nested scrollers.
+    pub fn scroll_offsets(&self) -> ScrollOffsets {
+        let mut offsets = ScrollOffsets::default();
+        for node in &self.nodes {
+            let SpatialTreeNodeInfo::Scroll(info) = &node.info else {
+                continue;
+            };
+            let id = info.external_id;
+            if info.offset == LayoutVector2D::zero() &&
+                *offsets.pipeline.get_or_insert(id.1) == id.1
+            {
+                offsets.at_origin.insert(id.0);
+            } else {
+                offsets.other.insert(id, info.offset);
+            }
+        }
+        offsets
     }
 
     /// Get the scroll offset for the given [`ExternalScrollId`] or `None` if that node cannot
