@@ -11,6 +11,7 @@
 mod byte_stream;
 mod media_source;
 mod player;
+pub use player::{Picture, TabMedia};
 
 use std::collections::HashMap;
 use std::ops::Range;

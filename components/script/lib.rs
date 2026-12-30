@@ -40,6 +40,7 @@ pub(crate) mod messaging;
 pub(crate) mod mime;
 mod navigation;
 mod realms;
+pub mod recording;
 mod routed_promise;
 mod runtime;
 mod scripting;

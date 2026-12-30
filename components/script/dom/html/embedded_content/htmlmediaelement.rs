@@ -2353,6 +2353,8 @@ impl HTMLMediaElement {
 
         let player_id = {
             let player_guard = player.lock().unwrap();
+            #[cfg(windows)]
+            player_guard.set_webview_id(window.webview_id());
 
             // We flag the media to enable download buffering when it's supposed to be big and
             // that happens heuristically for videos with preload="auto" and audio that loops.

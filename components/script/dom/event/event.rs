@@ -312,6 +312,9 @@ impl Event {
         legacy_target_override: bool,
         legacy_output_did_listeners_throw: Option<&Cell<bool>>,
     ) -> bool {
+        if self.is_trusted.get() {
+            crate::recording::observe(self, target, cx.no_gc());
+        }
         // From <https://html.spec.whatwg.org/multipage/#user-activation-processing-model>:
         // > When a user interaction causes firing of an activation triggering
         // > input event in a Document document, the user agent must perform

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use log::warn;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use servo_base::generic_channel::{self, GenericCallback};
+use servo_base::id::WebViewId;
 use servo_media_player::media_source::MediaSource;
 use servo_media_player::metadata::Metadata;
 use servo_media_player::video::{Buffer, VideoFrame, VideoFrameData, VideoFrameRenderer};
@@ -35,6 +36,135 @@ use crate::media_source::Source;
 use crate::{Com, backend_error, ranges};
 
 type PlayerResult<T> = std::result::Result<T, PlayerError>;
+
+type Tabs = std::collections::HashMap<WebViewId, Weak<TabMedia>>;
+static TABS: std::sync::LazyLock<Mutex<Tabs>> = std::sync::LazyLock::new(Default::default);
+
+/// One handle per embedder tab. No player or page is kept alive by the controls.
+pub struct TabMedia {
+    players: Mutex<Vec<Weak<Shared>>>,
+    muted: AtomicBool,
+    speed: Mutex<Option<f64>>,
+    changed: Box<dyn Fn() + Send + Sync>,
+}
+
+impl TabMedia {
+    pub fn new(id: WebViewId, changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        let tab = Arc::new(Self {
+            players: Default::default(),
+            muted: Default::default(),
+            speed: Default::default(),
+            changed: Box::new(changed),
+        });
+        let mut tabs = TABS.lock().unwrap();
+        tabs.retain(|_, t| t.strong_count() > 0);
+        tabs.insert(id, Arc::downgrade(&tab));
+        tab
+    }
+
+    pub fn mute(&self, on: bool) {
+        self.muted.store(on, Ordering::Relaxed);
+        for player in self
+            .players
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+        {
+            let _ = player.change(|c| c.tab_muted = on);
+        }
+    }
+
+    pub fn audible(&self) -> bool {
+        self.players
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|p| {
+                let engine = &p.engine.0;
+                unsafe {
+                    engine.HasAudio().as_bool()
+                        && !engine.IsPaused().as_bool()
+                        && !engine.IsEnded().as_bool()
+                        && !engine.GetMuted().as_bool()
+                        && engine.GetVolume() > 0.
+                }
+            })
+    }
+
+    /// Also reach media in subframes that the top-level script cannot access.
+    pub fn speed(&self, rate: Option<f64>) -> usize {
+        *self.speed.lock().unwrap() = rate.filter(|r| *r != 1.);
+        let Some(rate) = rate else { return 0 };
+        self.players
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|p| !p.control.lock().unwrap().suspended && p.set_rate(rate).is_ok())
+            .count()
+    }
+
+    pub fn picture(
+        &self,
+        automatic: bool,
+        redraw: impl Fn() + Send + Sync + 'static,
+    ) -> Option<Arc<Picture>> {
+        let player = self
+            .players
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|p| !p.control.lock().unwrap().suspended)
+            .filter(|p| unsafe { p.engine.0.HasVideo().as_bool() })
+            .filter(|p| !automatic || unsafe { !p.engine.0.GetMuted().as_bool() })
+            .max_by_key(|p| unsafe {
+                !p.engine.0.IsPaused().as_bool() && !p.engine.0.IsEnded().as_bool()
+            })?;
+        if automatic
+            && unsafe {
+                player.engine.0.IsPaused().as_bool() || player.engine.0.IsEnded().as_bool()
+            }
+        {
+            return None;
+        }
+        let picture = Arc::new(Picture {
+            player: Arc::downgrade(&player),
+            frame: Default::default(),
+            redraw: Box::new(redraw),
+        });
+        *player.picture.lock().unwrap() = Some(Arc::downgrade(&picture));
+        player.want_frame();
+        Some(picture)
+    }
+}
+
+/// The newest frame replaces an unpainted one. Never queue decoded frames.
+pub struct Picture {
+    player: Weak<Shared>,
+    frame: Mutex<Option<VideoFrame>>,
+    redraw: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Picture {
+    pub fn frame(&self) -> Option<VideoFrame> {
+        self.frame.lock().unwrap().clone()
+    }
+
+    pub fn active(&self) -> bool {
+        self.player
+            .upgrade()
+            .is_some_and(|p| !p.control.lock().unwrap().suspended)
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.notify_tab();
+    }
+}
 
 /// The largest width or height of a frame. Direct3D and the decoders stop near it too.
 const LARGEST_SIDE: u32 = 8192;
@@ -172,10 +302,13 @@ struct Control {
     suspended: bool,
     muted: bool,
     context_muted: bool,
+    tab_muted: bool,
 }
 
 /// The part of a player that its thread and the backend use too.
 pub(crate) struct Shared {
+    tab: std::sync::OnceLock<Weak<TabMedia>>,
+    picture: Mutex<Option<Weak<Picture>>>,
     engine: Com<IMFMediaEngine>,
     control: Mutex<Control>,
     /// Where the running seek goes to.
@@ -189,13 +322,24 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    fn set_rate(&self, rate: f64) -> PlayerResult<()> {
+        let engine = &self.engine.0;
+        // The engine goes back to its default rate when it loads.
+        unsafe {
+            engine
+                .SetDefaultPlaybackRate(rate)
+                .and_then(|()| engine.SetPlaybackRate(rate))
+        }
+        .map_err(backend_error)
+    }
+
     fn change(&self, change: impl FnOnce(&mut Control)) -> PlayerResult<()> {
         let mut control = self.control.lock().unwrap();
         change(&mut control);
         let engine = &self.engine.0;
         let result = unsafe {
             engine
-                .SetMuted(control.muted || control.context_muted)
+                .SetMuted(control.muted || control.context_muted || control.tab_muted)
                 .and_then(
                     |()| match control.play && !control.stopped && !control.suspended {
                         true if engine.IsPaused().as_bool() => engine.Play(),
@@ -204,8 +348,16 @@ impl Shared {
                     },
                 )
         };
+        drop(control);
+        self.notify_tab();
         let _ = self.messages.send(Message::Wake);
         result.map_err(backend_error)
+    }
+
+    fn notify_tab(&self) {
+        if let Some(tab) = self.tab.get().and_then(Weak::upgrade) {
+            (tab.changed)();
+        }
     }
 
     pub(crate) fn set_context_muted(&self, muted: bool) {
@@ -668,7 +820,14 @@ impl Worker {
         loop {
             let engine = &self.shared.engine.0;
             let playing = unsafe { !engine.IsPaused().as_bool() && !engine.IsEnded().as_bool() };
-            let visible = self.shared.visible.load(Ordering::Relaxed);
+            let visible = self.shared.visible.load(Ordering::Relaxed)
+                || self
+                    .shared
+                    .picture
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|p| p.strong_count() > 0);
             if visible {
                 hidden_since = None;
                 tried = false;
@@ -790,7 +949,19 @@ impl Worker {
 
     /// Shows the frame that is due, if there is a new one.
     fn tick(&mut self) {
-        if !self.has_new_frame() {
+        // A paused player has no next tick. The first handoff still needs
+        // the frame Media Foundation is holding at the current position.
+        if !self.has_new_frame()
+            && !(self.shared.wants_frame.load(Ordering::Relaxed)
+                && self
+                    .shared
+                    .picture
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|p| p.frame.lock().unwrap().is_none()))
+        {
             return;
         }
         let engine = &self.shared.engine.0;
@@ -806,6 +977,17 @@ impl Worker {
             Ok(Some(frame)) => {
                 self.shared.wants_frame.store(false, Ordering::Relaxed);
                 self.shared.rendered.fetch_add(1, Ordering::Relaxed);
+                if let Some(picture) = self
+                    .shared
+                    .picture
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                {
+                    *picture.frame.lock().unwrap() = Some(frame.clone());
+                    (picture.redraw)();
+                }
                 video.renderer.lock().unwrap().render(frame);
                 self.send(PlayerEvent::VideoFrameUpdated);
             },
@@ -908,6 +1090,17 @@ impl Worker {
     }
 
     fn handle(&mut self, event: MF_MEDIA_ENGINE_EVENT) {
+        if matches!(
+            event,
+            MF_MEDIA_ENGINE_EVENT_PLAYING
+                | MF_MEDIA_ENGINE_EVENT_PAUSE
+                | MF_MEDIA_ENGINE_EVENT_ENDED
+                | MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE
+                | MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA
+                | MF_MEDIA_ENGINE_EVENT_ERROR
+        ) {
+            self.shared.notify_tab();
+        }
         match event {
             MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA => {
                 self.metadata();
@@ -1011,6 +1204,8 @@ impl MediaFoundationPlayer {
             Ok(())
         })?;
         let shared = Arc::new(Shared {
+            tab: Default::default(),
+            picture: Default::default(),
             engine: Com(engine),
             control: Mutex::new(Control {
                 play: false,
@@ -1018,6 +1213,7 @@ impl MediaFoundationPlayer {
                 suspended: false,
                 muted: false,
                 context_muted: false,
+                tab_muted: false,
             }),
             seek: Default::default(),
             visible: AtomicBool::new(true),
@@ -1141,7 +1337,25 @@ impl MediaInstance for MediaFoundationPlayer {
 }
 
 impl Player for MediaFoundationPlayer {
+    fn set_webview_id(&self, id: WebViewId) {
+        let Some(tab) = TABS.lock().unwrap().get(&id).and_then(Weak::upgrade) else {
+            return;
+        };
+        let _ = self.shared.tab.set(Arc::downgrade(&tab));
+        let mut players = tab.players.lock().unwrap();
+        players.retain(|p| p.strong_count() > 0);
+        players.push(Arc::downgrade(&self.shared));
+        let _ = self
+            .shared
+            .change(|c| c.tab_muted = tab.muted.load(Ordering::Relaxed));
+    }
+
     fn play(&self) -> PlayerResult<()> {
+        if let Some(tab) = self.shared.tab.get().and_then(Weak::upgrade)
+            && let Some(rate) = *tab.speed.lock().unwrap()
+        {
+            let _ = self.shared.set_rate(rate);
+        }
         self.shared.change(|control| control.play = true)
     }
 
@@ -1215,14 +1429,7 @@ impl Player for MediaFoundationPlayer {
         if rate == 0. {
             return self.shared.change(|control| control.stopped = true);
         }
-        let engine = &self.shared.engine.0;
-        // The engine goes back to its default rate when it loads.
-        unsafe {
-            engine
-                .SetDefaultPlaybackRate(rate)
-                .and_then(|()| engine.SetPlaybackRate(rate))
-        }
-        .map_err(backend_error)?;
+        self.shared.set_rate(rate)?;
         self.shared.change(|control| control.stopped = false)
     }
 

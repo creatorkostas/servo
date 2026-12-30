@@ -111,6 +111,9 @@ pub enum StreamType {
 }
 
 pub trait Player: Send + MediaInstance + MallocSizeOf {
+    /// Associate players in subframes with their top-level tab.
+    #[cfg(windows)]
+    fn set_webview_id(&self, _id: servo_base::id::WebViewId) {}
     fn play(&self) -> Result<(), PlayerError>;
     fn pause(&self) -> Result<(), PlayerError>;
     fn paused(&self) -> bool;
